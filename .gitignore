@@ -1,0 +1,15 @@
+# External upstream repositories cloned locally into subfolders
+rea/
+rea-main/
+Decepticon/
+Decepticon-main/
+
+# Python / runtime artifacts
+__pycache__/
+*.pyc
+*.pyo
+logs/
+*.log
+.pc_baseline.json
+.env
+settings.json
