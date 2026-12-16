@@ -9,7 +9,9 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import logging
+import os
 import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -18,19 +20,33 @@ from tkinter import filedialog, messagebox, ttk
 
 from i18n import SUPPORTED_LANGUAGES, tr
 from local_triage import (
-    analyze_file,
+    ALL_PIPELINE_TOOLS,
+    ANALYSIS_REPOSITORY_NAMES,
     audit_directory,
+    build_actionable_guidance,
+    compute_overall_triage_summary,
+    configure_analysis_repositories,
     diff_folder_audit,
     diff_pc_baseline,
+    discover_tool_executables,
+    discover_tool_repositories,
+    export_html_bundle,
     fetch_llm_models,
+    format_extension_tool_display,
+    format_unified_iocs_text,
     inspect_local_pc,
+    inspect_tool_readiness,
+    is_trusted_hash,
+    load_recent_history,
     query_folder_audit_llm,
     query_local_llm,
     query_pc_audit_llm,
-    render_html_report,
+    record_recent_history,
     render_markdown_report,
-    run_rea_inspection,
+    run_selected_pipeline,
     save_pc_baseline,
+    toggle_trusted_hash,
+    write_atomic_bytes,
 )
 from theme import (
     FONT_BOLD,
@@ -44,12 +60,7 @@ from theme import (
     save_settings,
 )
 
-MODEL_PRESETS = [
-    "qwen3:8b",
-    "llama3.1:8b",
-    "Qwen4-35B-A3B",
-    "Qwopus3.6-27B-Coder-MTP",
-]
+MODEL_PRESETS: list[str] = []
 
 
 def _setup_logging() -> logging.Logger:
@@ -72,10 +83,37 @@ class TriageApp:
     def __init__(self, root: tk.Tk, initial_file: str = "") -> None:
         self.root = root
         saved = load_settings()
+        self.lang = saved.get("lang", "ko")
+        self.tool_path_vars = {
+            name: tk.StringVar(value=saved.get(f"{name}_path", ""))
+            for name in ("capa", "floss", "yara")
+        }
+        self.yara_rules_path_var = tk.StringVar(value=saved.get("yara_rules_path", ""))
+        self.tool_search_root_var = tk.StringVar(value=saved.get("tool_search_root", ""))
+        saved_enabled = saved.get("tool_enabled")
+        if not isinstance(saved_enabled, dict):
+            saved_enabled = {}
+        self.tool_enabled_vars = {
+            name: tk.BooleanVar(value=bool(saved_enabled.get(name, True)))
+            for name in ALL_PIPELINE_TOOLS
+        }
+        self.tool_repo_dirs: dict[str, str] = {}
+        for name in ("decepticon", "rea", "capa", "floss", "yara"):
+            saved_path = saved.get(f"{name}_repo_dir", "")
+            if saved_path and Path(saved_path).is_dir():
+                self.tool_repo_dirs[name] = str(Path(saved_path).resolve())
+        self.tool_repo_dirs.update(discover_tool_repositories())
+        configure_analysis_repositories(self.tool_repo_dirs)
+        self.tool_repo_status_var = tk.StringVar(value=self._format_repository_status())
+        for name, executable in discover_tool_executables(
+            None, self.tool_repo_dirs
+        ).items():
+            if not self.tool_path_vars[name].get().strip():
+                self.tool_path_vars[name].set(executable)
+
         self.theme_name = saved.get("theme", "다크")
         if self.theme_name not in THEMES:
             self.theme_name = "다크"
-        self.lang = saved.get("lang", "ko")
         self.colors = THEMES[self.theme_name]
         self._fullscreen = False
         self._pre_fs_geom = "1000x710"
@@ -85,17 +123,21 @@ class TriageApp:
         self.root.minsize(880, 620)
 
         self.file_var = tk.StringVar(value=initial_file)
-        self.llm_url_var = tk.StringVar(value="http://127.0.0.1:11434/v1")
-        self.model_var = tk.StringVar(value=MODEL_PRESETS[0])
+        self.llm_url_var = tk.StringVar(
+            value=str(saved.get("llm_url") or "http://127.0.0.1:11434/v1")
+        )
+        self.model_var = tk.StringVar(value=str(saved.get("llm_model") or ""))
         self.respect_gitignore_var = tk.BooleanVar(value=True)
         self.source_only_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value=tr(self.lang, "status_ready"))
 
-        self._available_models: list[str] = list(MODEL_PRESETS)
+        self._available_models: list[str] = []
         self._last_report: dict | None = None
         self._last_ai_text: str = ""
         self._last_folder_text: str = ""
         self._busy = False
+        self._cancel_event: threading.Event | None = None
+        self._paths_visible = False
         self._watch_active = False
         self._watch_dir: Path | None = None
         self._watch_seen: set[str] = set()
@@ -116,6 +158,9 @@ class TriageApp:
         self.root.bind("<F11>", lambda _e: self._toggle_fullscreen())
         self.root.bind("<Escape>", lambda _e: self._exit_fullscreen())
 
+        self.tool_readiness_var = tk.StringVar(value="")
+        self._refresh_tool_readiness()
+
         self._build_ui()
         self._apply_theme(self.theme_name, persist=False)
         self._apply_language(self.lang, persist=False)
@@ -128,6 +173,62 @@ class TriageApp:
 
     def _t(self, key: str) -> str:
         return tr(self.lang, key)
+
+    def _tool_settings(self) -> dict[str, object]:
+        settings: dict[str, object] = {
+            "capa_path": self.tool_path_vars["capa"].get().strip(),
+            "floss_path": self.tool_path_vars["floss"].get().strip(),
+            "yara_path": self.tool_path_vars["yara"].get().strip(),
+            "yara_rules_path": self.yara_rules_path_var.get().strip(),
+            "tool_search_root": self.tool_search_root_var.get().strip(),
+            "llm_url": self.llm_url_var.get().strip(),
+            "llm_model": self.model_var.get().strip(),
+            "tool_enabled": {
+                name: bool(var.get()) for name, var in self.tool_enabled_vars.items()
+            },
+        }
+        settings.update({
+            f"{name}_repo_dir": str(path)
+            for name, path in self.tool_repo_dirs.items()
+        })
+        return settings
+
+    def _enabled_tools_list(self) -> list[str]:
+        return [name for name in ALL_PIPELINE_TOOLS if self.tool_enabled_vars[name].get()]
+
+    def _on_tool_toggle(self) -> None:
+        self._update_pipeline_action_labels()
+        self._persist_settings()
+
+    def _update_pipeline_action_labels(self) -> None:
+        if not hasattr(self, "btn_static"):
+            return
+        active = len(self._enabled_tools_list())
+        total = len(ALL_PIPELINE_TOOLS)
+        self.btn_static.set_text(
+            self._t("btn_static_fmt").format(active=active, total=total)
+        )
+        self.btn_ai.set_text(
+            self._t("btn_ai_fmt").format(active=active, total=total)
+        )
+
+    def _format_repository_status(self) -> str:
+        labels = ", ".join(
+            f"{name.upper()}: {path}"
+            for name, path in sorted(self.tool_repo_dirs.items())
+        )
+        return self._t("tool_repo_status").format(
+            found=len(self.tool_repo_dirs),
+            total=len(ANALYSIS_REPOSITORY_NAMES),
+            paths=labels or self._t("tool_repo_none"),
+        )
+
+    def _persist_settings(self) -> None:
+        try:
+            save_settings(self.theme_name, self.lang, self._tool_settings())
+        except OSError as exc:
+            _LOG.error("Could not save GUI settings: %s", exc)
+            messagebox.showerror("설정 저장 오류", str(exc))
 
     def _toggle_fullscreen(self) -> None:
         self._fullscreen = not self._fullscreen
@@ -144,7 +245,7 @@ class TriageApp:
 
     def _build_ui(self) -> None:
         t = self.colors
-        # 1) 상단 통합 네비게이션 바 (타이틀 · 기능별 4탭 · 언어 · 테마 · 전체화면 · LLM 상태)
+        # 1) 상단 통합 네비게이션 바 (타이틀 · 기능별 탭 · 언어 · 테마 · 전체화면 · LLM 상태)
         header = tk.Frame(self.root, bg=t["panel"], padx=10, pady=6)
         header.pack(fill="x", side="top")
         self._panel_widgets.append((header, "panel"))
@@ -153,7 +254,7 @@ class TriageApp:
         self.lbl_header.pack(side="left", padx=(2, 10))
         self._labels_fg.append((self.lbl_header, "panel", "fg"))
 
-        for key, width in (("file", 80), ("folder", 82), ("pc", 82), ("ai", 78)):
+        for key, width in (("tools", 74), ("file", 78), ("folder", 78), ("pc", 78), ("ai", 78)):
             nb = RoundedButton(
                 header, "", lambda k=key: self._select_nav_tab(k), width=width, parent_bg=t["panel"]
             )
@@ -162,20 +263,21 @@ class TriageApp:
             self._nav_buttons[key] = nb
 
         self.llm_badge = tk.Label(
-            header, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=9, pady=4
+            header, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=9, pady=4, cursor="hand2"
         )
         self.llm_badge.pack(side="right", padx=(4, 0))
+        self.llm_badge.bind("<Button-1>", lambda _e: self._on_llm_badge_click())
 
-        self.btn_fs = RoundedButton(header, "", self._toggle_fullscreen, width=96, parent_bg=t["panel"])
+        self.btn_fs = RoundedButton(header, "", self._toggle_fullscreen, width=44, parent_bg=t["panel"])
         self.btn_fs.pack(side="right", padx=2)
         self._buttons_by_parent.append((self.btn_fs, "panel"))
 
-        self.btn_theme = RoundedButton(header, "", self._show_theme_menu, width=102, parent_bg=t["panel"])
+        self.btn_theme = RoundedButton(header, "", self._show_theme_menu, width=68, parent_bg=t["panel"])
         self.btn_theme.pack(side="right", padx=2)
         self._buttons_by_parent.append((self.btn_theme, "panel"))
 
-        self.btn_lang = RoundedButton(header, "", self._show_lang_menu, width=96, parent_bg=t["panel"])
-        self.btn_lang.pack(side="right", padx=2)
+        self.btn_lang = RoundedButton(header, "", self._show_lang_menu, width=86, parent_bg=t["panel"])
+        self.btn_lang.pack(side="right", padx=(12, 2))
         self._buttons_by_parent.append((self.btn_lang, "panel"))
 
         # 2) 기능별 1단 리본 패널 (선택된 탭의 컨트롤만 1줄로 표시 + 우측 공통 저장/초기화)
@@ -218,19 +320,26 @@ class TriageApp:
         self._buttons_by_parent.append((self.btn_browse, "card"))
 
         self.btn_static = RoundedButton(
-            p_file, "", lambda: self.start_analysis(use_llm=False), width=86, height=28, parent_bg=t["card"]
+            p_file, "", lambda: self.start_analysis(use_llm=False), width=102, height=28, parent_bg=t["card"]
         )
         self.btn_static.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_static, "card"))
 
         self.btn_ai = RoundedButton(
-            p_file, "", lambda: self.start_analysis(use_llm=True), accent=True, width=106, height=28, parent_bg=t["card"]
+            p_file, "", lambda: self.start_analysis(use_llm=True), accent=True, width=102, height=28, parent_bg=t["card"]
         )
         self.btn_ai.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_ai, "card"))
 
+        self.btn_stop = RoundedButton(
+            p_file, "", self.cancel_current_analysis, width=56, height=28, parent_bg=t["card"]
+        )
+        self.btn_stop.pack(side="left", padx=2)
+        self.btn_stop.set_enabled(False)
+        self._buttons_by_parent.append((self.btn_stop, "card"))
+
         self.btn_ws_copy = RoundedButton(
-            p_file, "", self.copy_to_decepticon_workspace, width=112, height=28, parent_bg=t["card"]
+            p_file, "", self.copy_to_decepticon_workspace, width=104, height=28, parent_bg=t["card"]
         )
         self.btn_ws_copy.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_ws_copy, "card"))
@@ -291,6 +400,13 @@ class TriageApp:
         self.btn_watch.pack(side="left")
         self._buttons_by_parent.append((self.btn_watch, "card"))
 
+        self.watch_status_var = tk.StringVar(value="")
+        self.lbl_watch_dir = tk.Label(
+            p_pc, textvariable=self.watch_status_var, bg=t["card"], fg=t["muted"], font=FONT_UI, anchor="w"
+        )
+        self.lbl_watch_dir.pack(side="left", padx=(10, 0), fill="x", expand=True)
+        self._labels_fg.append((self.lbl_watch_dir, "card", "muted"))
+
         # 2-4) 설정 · AI 탭
         p_ai = tk.Frame(cfg, bg=t["card"])
         self._panel_widgets.append((p_ai, "card"))
@@ -301,18 +417,25 @@ class TriageApp:
         self._labels_fg.append((self.lbl_llm_url, "card", "muted"))
 
         ent_url = tk.Entry(
-            p_ai, textvariable=self.llm_url_var, width=32, bg=t["input"], fg=t["fg"],
+            p_ai, textvariable=self.llm_url_var, width=30, bg=t["input"], fg=t["fg"],
             insertbackground=t["fg"], relief="flat", font=FONT_MONO,
         )
-        ent_url.pack(side="left", ipady=4, padx=(0, 12))
+        ent_url.pack(side="left", ipady=4, padx=(0, 10))
         self._entries.append(ent_url)
 
         self.lbl_model = tk.Label(p_ai, text="", anchor="w", bg=t["card"], fg=t["muted"], font=FONT_BOLD)
         self.lbl_model.pack(side="left", padx=(0, 6))
         self._labels_fg.append((self.lbl_model, "card", "muted"))
 
+        ent_model = tk.Entry(
+            p_ai, textvariable=self.model_var, width=22, bg=t["input"], fg=t["fg"],
+            insertbackground=t["fg"], relief="flat", font=FONT_MONO,
+        )
+        ent_model.pack(side="left", ipady=4, padx=(0, 4))
+        self._entries.append(ent_model)
+
         self.btn_model = RoundedButton(
-            p_ai, f"{self.model_var.get()} ▾", self._show_model_menu, width=196, height=28, parent_bg=t["card"]
+            p_ai, "▾", self._show_model_menu, width=30, height=28, parent_bg=t["card"]
         )
         self.btn_model.pack(side="left", padx=(0, 8))
         self._buttons_by_parent.append((self.btn_model, "card"))
@@ -320,6 +443,184 @@ class TriageApp:
         self.btn_ping = RoundedButton(p_ai, "", self.check_llm_health, width=88, height=28, parent_bg=t["card"])
         self.btn_ping.pack(side="left")
         self._buttons_by_parent.append((self.btn_ping, "card"))
+
+        p_tools = tk.Frame(cfg, bg=t["card"])
+        self._panel_widgets.append((p_tools, "card"))
+        self._sub_panels["tools"] = p_tools
+
+        tool_actions = tk.Frame(p_tools, bg=t["card"])
+        tool_actions.pack(fill="x")
+        self._panel_widgets.append((tool_actions, "card"))
+
+        self.btn_toggle_paths = RoundedButton(
+            tool_actions,
+            "",
+            self._toggle_paths_panel,
+            width=86,
+            height=28,
+            parent_bg=t["card"],
+        )
+        self.btn_toggle_paths.pack(side="left", padx=(0, 8))
+        self._buttons_by_parent.append((self.btn_toggle_paths, "card"))
+
+        self._tool_checks: dict[str, tk.Checkbutton] = {}
+        for name in ALL_PIPELINE_TOOLS:
+            check = tk.Checkbutton(
+                tool_actions,
+                text=self._t(f"tool_{name}"),
+                variable=self.tool_enabled_vars[name],
+                command=self._on_tool_toggle,
+                bg=t["card"],
+                fg=t["fg"],
+                selectcolor=t["input"],
+                activebackground=t["card"],
+                activeforeground=t["fg"],
+                font=FONT_BOLD,
+            )
+            check.pack(side="left", padx=(0, 6))
+            self._checks.append(check)
+            self._tool_checks[name] = check
+
+        self.btn_run_tools = RoundedButton(
+            tool_actions,
+            "",
+            self.run_selected_tools,
+            accent=True,
+            width=104,
+            height=28,
+            parent_bg=t["card"],
+        )
+        self.btn_run_tools.pack(side="left", padx=(6, 4))
+        self._buttons_by_parent.append((self.btn_run_tools, "card"))
+
+        self.btn_stop_tools = RoundedButton(
+            tool_actions,
+            "",
+            self.cancel_current_analysis,
+            width=56,
+            height=28,
+            parent_bg=t["card"],
+        )
+        self.btn_stop_tools.pack(side="left")
+        self.btn_stop_tools.set_enabled(False)
+        self._buttons_by_parent.append((self.btn_stop_tools, "card"))
+
+        self.lbl_readiness = tk.Label(
+            tool_actions,
+            textvariable=self.tool_readiness_var,
+            bg=t["card"],
+            fg=t["muted"],
+            font=FONT_UI,
+            anchor="e",
+        )
+        self.lbl_readiness.pack(side="right", padx=(8, 0))
+        self._labels_fg.append((self.lbl_readiness, "card", "muted"))
+
+        self.tool_paths_frame = tk.Frame(p_tools, bg=t["card"])
+        self._panel_widgets.append((self.tool_paths_frame, "card"))
+        tool_paths = self.tool_paths_frame
+        for col in (1, 4):
+            tool_paths.grid_columnconfigure(col, weight=1)
+
+        self.tool_path_labels: dict[str, tk.Label] = {}
+        self.tool_path_entries: dict[str, tk.Entry] = {}
+        self.tool_path_buttons: dict[str, RoundedButton] = {}
+        path_rows = (
+            (0, "capa", "floss"),
+            (1, "yara", "yara_rules"),
+        )
+        for row, left_key, right_key in path_rows:
+            for label_col, entry_col, button_col, key in (
+                (0, 1, 2, left_key),
+                (3, 4, 5, right_key),
+            ):
+                if key == "yara_rules":
+                    label = tk.Label(
+                        tool_paths, text="", bg=t["card"], fg=t["muted"], font=FONT_BOLD, anchor="w"
+                    )
+                    entry_var = self.yara_rules_path_var
+                    browse_cmd = self.browse_yara_rules
+                else:
+                    label = tk.Label(
+                        tool_paths, text="", bg=t["card"], fg=t["muted"], font=FONT_BOLD, anchor="w"
+                    )
+                    entry_var = self.tool_path_vars[key]
+                    browse_cmd = lambda n=key: self.browse_tool_executable(n)
+                label.grid(row=row, column=label_col, sticky="w", padx=(0, 5), pady=2)
+                self._labels_fg.append((label, "card", "muted"))
+                self.tool_path_labels[key] = label
+                entry = tk.Entry(
+                    tool_paths,
+                    textvariable=entry_var,
+                    bg=t["input"],
+                    fg=t["fg"],
+                    insertbackground=t["fg"],
+                    relief="flat",
+                    font=FONT_MONO,
+                )
+                entry.grid(row=row, column=entry_col, sticky="ew", padx=(0, 5), pady=2, ipady=3)
+                self._entries.append(entry)
+                self.tool_path_entries[key] = entry
+                button = RoundedButton(
+                    tool_paths, "", browse_cmd, width=62, height=26, parent_bg=t["card"]
+                )
+                button.grid(row=row, column=button_col, sticky="e", padx=(0, 10), pady=1)
+                self._buttons_by_parent.append((button, "card"))
+                self.tool_path_buttons[key] = button
+
+        search_label = tk.Label(
+            tool_paths, text="", bg=t["card"], fg=t["muted"], font=FONT_BOLD, anchor="w"
+        )
+        search_label.grid(row=2, column=0, sticky="w", padx=(0, 5), pady=(5, 2))
+        self._labels_fg.append((search_label, "card", "muted"))
+        self.tool_path_labels["search_root"] = search_label
+        search_entry = tk.Entry(
+            tool_paths,
+            textvariable=self.tool_search_root_var,
+            bg=t["input"],
+            fg=t["fg"],
+            insertbackground=t["fg"],
+            relief="flat",
+            font=FONT_MONO,
+        )
+        search_entry.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(0, 5), pady=(5, 2), ipady=3)
+        self._entries.append(search_entry)
+        self.tool_path_entries["search_root"] = search_entry
+        search_button = RoundedButton(
+            tool_paths,
+            "",
+            self.browse_repository_search_root,
+            width=62,
+            height=26,
+            parent_bg=t["card"],
+        )
+        search_button.grid(row=2, column=4, sticky="e", padx=(0, 5), pady=(4, 1))
+        self._buttons_by_parent.append((search_button, "card"))
+        self.tool_path_buttons["search_root"] = search_button
+
+        self.btn_detect_tools = RoundedButton(
+            tool_paths,
+            "",
+            self.auto_detect_tools,
+            width=96,
+            height=26,
+            parent_bg=t["card"],
+        )
+        self.btn_detect_tools.grid(row=2, column=5, sticky="e", padx=(0, 10), pady=(4, 1))
+        self._buttons_by_parent.append((self.btn_detect_tools, "card"))
+
+        repo_status = tk.Label(
+            tool_paths,
+            textvariable=self.tool_repo_status_var,
+            bg=t["card"],
+            fg=t["muted"],
+            anchor="w",
+            justify="left",
+            wraplength=900,
+            font=FONT_UI,
+        )
+        repo_status.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(3, 0))
+        self._labels_fg.append((repo_status, "card", "muted"))
 
         self._select_nav_tab("file")
 
@@ -351,13 +652,35 @@ class TriageApp:
             self._labels_fg.append((lbl, "panel", "fg"))
             self.meta_labels[key] = lbl
 
-        # 5) 결과 뷰 (6탭)
+        self.btn_actions = RoundedButton(
+            summary, "", self._show_actions_menu, width=74, height=28, parent_bg=t["panel"]
+        )
+        self.btn_actions.pack(side="right", padx=(10, 0))
+        self._buttons_by_parent.append((self.btn_actions, "panel"))
+
+        # 5) 결과 뷰 (기존 탭 + 확장 도구 결과)
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
         self.txt_ai = self._make_text_tab(self.notebook, "tab_ai", FONT_UI)
         self.txt_static = self._make_text_tab(self.notebook, "tab_static", FONT_MONO)
         self.txt_rea = self._make_text_tab(self.notebook, "tab_rea", FONT_MONO)
+        self.tool_results_frame = tk.Frame(self.notebook, bg=t["input"])
+        self.notebook.add(self.tool_results_frame, text=self._t("tab_tools"))
+        self._tab_frames.append(self.tool_results_frame)
+        self.tool_results_notebook = ttk.Notebook(self.tool_results_frame)
+        self.tool_results_notebook.pack(fill="both", expand=True)
+        self.tool_result_texts: dict[str, tk.Text] = {}
+        self.tool_result_frames: dict[str, tk.Frame] = {}
+        for name in ("capa", "floss", "yara"):
+            self.tool_result_texts[name] = self._make_text_tab(
+                self.tool_results_notebook, f"tool_{name}", FONT_MONO
+            )
+            self.tool_result_frames[name] = self.tool_result_texts[name].master
+        self.tool_result_texts["pipeline"] = self._make_text_tab(
+            self.tool_results_notebook, "tool_pipeline", FONT_MONO
+        )
+        self.tool_result_frames["pipeline"] = self.tool_result_texts["pipeline"].master
         self.txt_folder = self._make_text_tab(self.notebook, "tab_folder", FONT_MONO)
         self.txt_pc = self._make_text_tab(self.notebook, "tab_pc", FONT_MONO)
         self.txt_json = self._make_text_tab(self.notebook, "tab_json", FONT_MONO)
@@ -428,6 +751,19 @@ class TriageApp:
         for k, nb in self._nav_buttons.items():
             nb.set_override_fill(t["accent"] if k == tab_key else None)
 
+    def _toggle_paths_panel(self) -> None:
+        self._paths_visible = not self._paths_visible
+        if self._paths_visible:
+            self.tool_paths_frame.pack(fill="x", pady=(6, 0))
+            self.btn_toggle_paths.set_text(self._t("tool_paths_hide"))
+        else:
+            self.tool_paths_frame.pack_forget()
+            self.btn_toggle_paths.set_text(self._t("tool_paths_show"))
+
+    def _on_llm_badge_click(self) -> None:
+        self._select_nav_tab("ai")
+        self.check_llm_health()
+
     def _apply_theme(self, theme_name: str, *, persist: bool = True) -> None:
         self.theme_name = theme_name
         t = apply_ttk_theme(self.root, theme_name)
@@ -453,27 +789,40 @@ class TriageApp:
             btn.apply_theme(t, t[role])
         for k, nb in self._nav_buttons.items():
             nb.set_override_fill(t["accent"] if k == self._active_nav else None)
-        self.btn_theme.set_text(f"{self._t('theme_btn')}: {theme_name} ▾")
+        self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
         self._update_llm_badge(self._llm_ok, count=self._llm_count)
         if persist:
-            save_settings(self.theme_name, self.lang)
+            self._persist_settings()
 
     def _apply_language(self, lang_code: str, *, persist: bool = True) -> None:
         self.lang = lang_code
         self.root.title(self._t("title"))
         self.lbl_header.configure(text=self._t("header_title"))
-        for key, tkey in (("file", "nav_file"), ("folder", "nav_folder"), ("pc", "nav_pc"), ("ai", "nav_ai")):
+        for key, tkey in (
+            ("tools", "nav_tools"),
+            ("file", "nav_file"),
+            ("folder", "nav_folder"),
+            ("pc", "nav_pc"),
+            ("ai", "nav_ai"),
+        ):
             self._nav_buttons[key].set_text(self._t(tkey))
         self.btn_folder.set_text(self._t("btn_folder"))
         self.btn_pc.set_text(self._t("btn_pc"))
         self.btn_watch.set_text(self._t("btn_watch_stop") if self._watch_active else self._t("btn_watch"))
-        self.btn_static.set_text(self._t("btn_static"))
-        self.btn_ai.set_text(self._t("btn_ai"))
+        self.watch_status_var.set(
+            self._t("watch_active").format(folder=self._watch_dir.name)
+            if self._watch_active and self._watch_dir
+            else ""
+        )
+        self._update_pipeline_action_labels()
+        self.btn_stop.set_text(self._t("btn_stop"))
+        self.btn_stop_tools.set_text(self._t("btn_stop"))
         self.btn_save.set_text(self._t("btn_save"))
         self.btn_clear.set_text(self._t("btn_clear"))
+        self.btn_actions.set_text(self._t("btn_actions"))
         self.btn_ping.set_text(self._t("btn_ping"))
         self.btn_fs.set_text(self._t("btn_fs"))
-        self.btn_theme.set_text(f"{self._t('theme_btn')}: {self.theme_name} ▾")
+        self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
         lang_label = dict(SUPPORTED_LANGUAGES).get(lang_code, lang_code)
         self.btn_lang.set_text(f"{lang_label} ▾")
 
@@ -486,19 +835,38 @@ class TriageApp:
         self.chk_gi.configure(text=self._t("chk_gitignore"))
         self.chk_src.configure(text=self._t("chk_source_only"))
         self.btn_diff_json.set_text(self._t("btn_diff_json"))
+        self.btn_toggle_paths.set_text(
+            self._t("tool_paths_hide") if self._paths_visible else self._t("tool_paths_show")
+        )
+        for name, check in self._tool_checks.items():
+            check.configure(text=self._t(f"tool_{name}"))
+        self.btn_run_tools.set_text(self._t("tool_run_selected"))
+        self.btn_detect_tools.set_text(self._t("tool_detect"))
+        for key, label in self.tool_path_labels.items():
+            if key == "yara_rules":
+                tkey = "tool_rules_dir"
+            elif key == "search_root":
+                tkey = "tool_path_search_root"
+            else:
+                tkey = f"tool_path_{key}"
+            label.configure(text=self._t(tkey))
+        for button in self.tool_path_buttons.values():
+            button.set_text(self._t("tool_browse"))
 
         for key, tkey in (("format", "card_fmt"), ("packer", "card_packer"), ("risk", "card_risk"), ("sha256", "card_sha")):
             self.card_title_labels[key].configure(text=self._t(tkey))
 
-        tab_keys = ("tab_ai", "tab_static", "tab_rea", "tab_folder", "tab_pc", "tab_json")
+        tab_keys = ("tab_ai", "tab_static", "tab_rea", "tab_tools", "tab_folder", "tab_pc", "tab_json")
         for idx, tkey in enumerate(tab_keys):
             self.notebook.tab(idx, text=self._t(tkey))
+        for idx, name in enumerate(("pipeline", "capa", "floss", "yara")):
+            self.tool_results_notebook.tab(idx, text=self._t(f"tool_{name}"))
 
         self._update_llm_badge(self._llm_ok, count=self._llm_count)
         if not self._last_report:
             self.status_var.set(self._t("status_ready"))
         if persist:
-            save_settings(self.theme_name, self.lang)
+            self._persist_settings()
 
     def _set_text(self, widget: tk.Text, content: str) -> None:
         widget.configure(state="normal")
@@ -517,15 +885,22 @@ class TriageApp:
             activeforeground=t["accent_fg"],
             font=FONT_UI,
         )
-        for name in self._available_models:
-            menu.add_command(label=name, command=lambda n=name: self._select_model(n))
+        candidates = list(self._available_models)
+        current = self.model_var.get().strip()
+        if current and current not in candidates:
+            candidates.insert(0, current)
+        if not candidates:
+            menu.add_command(label="(연결된 서버 모델 없음 — 직접 입력 가능)", state="disabled")
+        else:
+            for name in candidates:
+                menu.add_command(label=name, command=lambda n=name: self._select_model(n))
         x = self.btn_model.winfo_rootx()
         y = self.btn_model.winfo_rooty() + self.btn_model.winfo_height()
         menu.tk_popup(x, y)
 
     def _select_model(self, name: str) -> None:
         self.model_var.set(name)
-        self.btn_model.set_text(f"{name} ▾")
+        self._persist_settings()
 
     def browse_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -539,8 +914,290 @@ class TriageApp:
             self.file_var.set(selected)
             self.status_var.set(f"선택됨: {selected}")
 
+    def browse_tool_executable(self, name: str) -> None:
+        selected = filedialog.askopenfilename(
+            title=f"{name.upper()} 실행 파일 선택",
+            filetypes=[("실행 파일", "*.exe"), ("모든 파일", "*.*")],
+        )
+        if selected:
+            self.tool_path_vars[name].set(selected)
+            self._refresh_tool_readiness()
+            self._persist_settings()
+            self.status_var.set(f"{name.upper()} 경로 저장 완료")
+
+    def browse_yara_rules(self) -> None:
+        selected = filedialog.askdirectory(title="YARA 룰 폴더 선택")
+        if selected:
+            self.yara_rules_path_var.set(selected)
+            self._refresh_tool_readiness()
+            self._persist_settings()
+            self.status_var.set("YARA 룰 폴더 저장 완료")
+
+    def browse_repository_search_root(self) -> None:
+        selected = filedialog.askdirectory(title="도구 저장소가 들어 있는 상위 폴더 선택")
+        if selected:
+            self.tool_search_root_var.set(selected)
+            self.auto_detect_tools()
+
+    def _refresh_tool_readiness(self) -> None:
+        exec_paths = {name: var.get().strip() for name, var in self.tool_path_vars.items()}
+        readiness = inspect_tool_readiness(exec_paths, self.yara_rules_path_var.get().strip())
+        short_labels = {
+            "decepticon": "Dec",
+            "rea": "REA",
+            "capa": "CAPA",
+            "floss": "FLOSS",
+            "yara": "YARA",
+        }
+        parts = [
+            f"{short_labels[n]}:{'준비' if readiness[n]['status'] == 'ready' else '미설정'}"
+            for n in ALL_PIPELINE_TOOLS
+        ]
+        self.tool_readiness_var.set(" | ".join(parts))
+
+    def _compose_ai_tab_text(
+        self,
+        report: dict,
+        rea_data: dict | None,
+        ai_text: str,
+    ) -> str:
+        guidance = build_actionable_guidance(report, rea_data)
+        body = (ai_text or "").strip()
+        if body:
+            return f"{guidance}\n\n=== [로컬 LLM 요약] ===\n{body}"
+        return guidance
+
+    def _show_actions_menu(self) -> None:
+        t = self.colors
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=t["panel"],
+            fg=t["fg"],
+            activebackground=t["accent"],
+            activeforeground=t["accent_fg"],
+            font=FONT_UI,
+        )
+        menu.add_command(label="AI만 재요약 (기존 결과 활용)", command=self.reanalyze_ai_only)
+        menu.add_separator()
+        menu.add_command(label="SHA-256 복사", command=self.copy_sha256)
+        menu.add_command(label="AI 요약 / 안내 복사", command=self.copy_ai_summary)
+        menu.add_command(label="통합 IOC 복사", command=self.copy_unified_iocs)
+        menu.add_separator()
+        menu.add_command(label="파일 위치 열기 (실행 안 함)", command=self.open_target_location)
+        menu.add_command(label="저장된 JSON 불러오기", command=self.load_saved_json_report)
+
+        hist_menu = tk.Menu(
+            menu,
+            tearoff=0,
+            bg=t["panel"],
+            fg=t["fg"],
+            activebackground=t["accent"],
+            activeforeground=t["accent_fg"],
+            font=FONT_UI,
+        )
+        history = load_recent_history()
+        if not history:
+            hist_menu.add_command(label="(최근 분석 이력 없음)", state="disabled")
+        else:
+            for idx, item in enumerate(history):
+                label = f"{item.get('timestamp', '')} — {Path(str(item.get('file') or '-')).name}"
+                hist_menu.add_command(
+                    label=label,
+                    command=lambda entry=item: self._load_history_entry(entry),
+                )
+        menu.add_cascade(label="최근 분석 이력 (10건)", menu=hist_menu)
+
+        sha = str((self._last_report or {}).get("sha256") or "")
+        trusted_label = (
+            "신뢰 파일 예외 해제 (SHA-256)"
+            if sha and is_trusted_hash(sha)
+            else "신뢰 파일 예외 등록 (SHA-256)"
+        )
+        menu.add_separator()
+        menu.add_command(label=trusted_label, command=self.toggle_current_trusted_hash)
+
+        x = self.btn_actions.winfo_rootx()
+        y = self.btn_actions.winfo_rooty() + self.btn_actions.winfo_height()
+        menu.tk_popup(x, y)
+
+    def _copy_to_clipboard(self, text: str, label: str) -> None:
+        if not text.strip():
+            messagebox.showinfo("안내", f"복사할 {label} 내용이 없습니다.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_var.set(f"클립보드에 복사됨: {label}")
+
+    def copy_sha256(self) -> None:
+        sha = str((self._last_report or {}).get("sha256") or "")
+        self._copy_to_clipboard(sha, "SHA-256")
+
+    def copy_ai_summary(self) -> None:
+        self._copy_to_clipboard(self.txt_ai.get("1.0", "end").strip(), "안내/AI 요약")
+
+    def copy_unified_iocs(self) -> None:
+        if not self._last_report:
+            messagebox.showinfo("안내", "먼저 분석을 실행하세요.")
+            return
+        self._copy_to_clipboard(format_unified_iocs_text(self._last_report), "통합 IOC")
+
+    def open_target_location(self) -> None:
+        raw = str((self._last_report or {}).get("file") or self.file_var.get()).strip().strip('"')
+        if not raw:
+            messagebox.showinfo("안내", "대상 파일 경로가 없습니다.")
+            return
+        target = Path(raw)
+        if not target.exists():
+            messagebox.showerror("오류", f"경로를 찾을 수 없습니다:\n{target}")
+            return
+        if os.name == "nt":
+            subprocess.Popen(["explorer", f"/select,{target.resolve()}"])
+        else:
+            messagebox.showinfo("위치", str(target.resolve().parent))
+        self.status_var.set(f"탐색기에서 위치 열기: {target.name}")
+
+    def reanalyze_ai_only(self) -> None:
+        if self._busy:
+            return
+        if not self._last_report:
+            messagebox.showinfo("안내", "먼저 정적 분석 또는 점검을 실행하세요.")
+            return
+        llm_url = self.llm_url_var.get().strip()
+        model = self.model_var.get().strip()
+        if not llm_url or not model:
+            messagebox.showwarning("안내", "'설정 · AI' 탭에서 LLM URL과 모델명을 입력하세요.")
+            self._select_nav_tab("ai")
+            return
+        report = self._last_report
+        self._set_busy(True)
+        self.status_var.set(f"기존 결과로 LLM({model}) 재요약 중...")
+
+        def _worker() -> None:
+            try:
+                if "items" in report:
+                    ai_text = query_folder_audit_llm(report, base_url=llm_url, model=model)
+                elif report.get("kind") == "local_pc_audit":
+                    ai_text = query_pc_audit_llm(report, base_url=llm_url, model=model)
+                else:
+                    ai_text = query_local_llm(report, base_url=llm_url, model=model)
+                self.root.after(0, lambda t=ai_text: self._apply_ai_reanalysis(t))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_ai_reanalysis(self, ai_text: str) -> None:
+        self._last_ai_text = ai_text
+        if self._last_report:
+            self._set_text(
+                self.txt_ai,
+                self._compose_ai_tab_text(self._last_report, getattr(self, "_last_rea_data", None), ai_text),
+            )
+            record_recent_history(self._last_report, ai_text)
+        self.notebook.select(self.txt_ai.master)
+        self.status_var.set("기존 결과 AI 재요약 완료")
+        self._set_busy(False)
+
+    def load_saved_json_report(self) -> None:
+        if self._busy:
+            return
+        selected = filedialog.askopenfilename(
+            title="저장된 분석 JSON 불러오기",
+            filetypes=[("JSON 파일", "*.json"), ("모든 파일", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            raw = json.loads(Path(selected).read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("불러오기 오류", f"JSON을 읽지 못했습니다:\n{exc}")
+            return
+        if isinstance(raw, dict) and "report" in raw and isinstance(raw["report"], dict):
+            report = raw["report"]
+            ai_summary = str(raw.get("ai_summary") or "")
+        elif isinstance(raw, dict):
+            report = raw
+            ai_summary = ""
+        else:
+            messagebox.showerror("불러오기 오류", "지원되지 않는 JSON 형식입니다.")
+            return
+        self._restore_report_view(report, ai_summary)
+        self.status_var.set(f"저장된 JSON 불러옴: {Path(selected).name}")
+
+    def _load_history_entry(self, entry: dict) -> None:
+        report = entry.get("report")
+        if not isinstance(report, dict):
+            return
+        self._restore_report_view(report, str(entry.get("ai_summary") or ""))
+        self.status_var.set(f"최근 이력 복원: {Path(str(entry.get('file') or '-')).name}")
+
+    def _restore_report_view(self, report: dict, ai_summary: str) -> None:
+        if "items" in report:
+            self._render_folder_audit(report, ai_summary)
+        elif report.get("kind") == "local_pc_audit":
+            self._render_pc_audit(report, ai_summary)
+        else:
+            if report.get("file"):
+                self.file_var.set(str(report["file"]))
+            rea_data = report.get("rea") if isinstance(report.get("rea"), dict) else {"available": False}
+            self._render_results(report, rea_data, ai_summary, record_history=False)
+
+    def toggle_current_trusted_hash(self) -> None:
+        sha = str((self._last_report or {}).get("sha256") or "")
+        if not sha:
+            messagebox.showinfo("안내", "SHA-256 해시가 있는 파일 분석 결과가 필요합니다.")
+            return
+        label = Path(str(self._last_report.get("file") or "")).name
+        added = toggle_trusted_hash(sha, label=label)
+        self.status_var.set(
+            f"신뢰 파일 예외 {'등록' if added else '해제'}됨: {sha[:12]}..."
+        )
+        if self._last_report and "items" not in self._last_report and self._last_report.get("kind") != "local_pc_audit":
+            self._render_results(
+                self._last_report,
+                getattr(self, "_last_rea_data", {"available": False}),
+                self._last_ai_text,
+                record_history=False,
+            )
+
+    def auto_detect_tools(self) -> None:
+        search_root = self.tool_search_root_var.get().strip()
+        try:
+            repositories = discover_tool_repositories(search_root or None)
+        except FileNotFoundError as exc:
+            messagebox.showerror(self._t("tool_title"), str(exc))
+            return
+        self.tool_repo_dirs.update(repositories)
+        configure_analysis_repositories(self.tool_repo_dirs)
+        discovered = discover_tool_executables(None, self.tool_repo_dirs)
+        for name in ("capa", "floss", "yara"):
+            current = self.tool_path_vars[name].get().strip()
+            if name in discovered and (not current or not Path(current).is_file()):
+                self.tool_path_vars[name].set(discovered[name])
+        self.tool_repo_status_var.set(self._format_repository_status())
+        self._refresh_tool_readiness()
+        self._persist_settings()
+        self.status_var.set(
+            self._t("tool_detected").format(
+                repos=len(self.tool_repo_dirs),
+                repo_total=len(ANALYSIS_REPOSITORY_NAMES),
+                found=len(discovered),
+                total=3,
+            )
+        )
+
+    def run_selected_tools(self) -> None:
+        self.start_analysis(use_llm=False)
+
+    def cancel_current_analysis(self) -> None:
+        if self._cancel_event is not None and not self._cancel_event.is_set():
+            self._cancel_event.set()
+            self.status_var.set("분석 중지 요청 중...")
+
     def check_llm_health(self) -> None:
         url = self.llm_url_var.get().strip()
+        self._persist_settings()
 
         def _worker() -> None:
             ok, models = fetch_llm_models(url, timeout=3)
@@ -553,13 +1210,11 @@ class TriageApp:
         t = self.colors
         if ok:
             if models:
-                merged = list(models)
-                for m in MODEL_PRESETS:
-                    if m not in merged:
-                        merged.append(m)
-                self._available_models = merged
-                if self.model_var.get() not in models:
-                    self._select_model(models[0])
+                self._available_models = list(models)
+                current = self.model_var.get().strip()
+                if not current:
+                    self.model_var.set(models[0])
+                    self._persist_settings()
                 self._llm_count = len(models)
             elif count:
                 self._llm_count = count
@@ -575,6 +1230,19 @@ class TriageApp:
         self.btn_pc.set_enabled(not busy)
         self.btn_static.set_enabled(not busy)
         self.btn_ai.set_enabled(not busy)
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.set_enabled(busy)
+        if hasattr(self, "btn_stop_tools"):
+            self.btn_stop_tools.set_enabled(busy)
+        if hasattr(self, "btn_run_tools"):
+            self.btn_run_tools.set_enabled(not busy)
+            self.btn_detect_tools.set_enabled(not busy)
+            for button in self.tool_path_buttons.values():
+                button.set_enabled(not busy)
+            for entry in self.tool_path_entries.values():
+                entry.configure(state=tk.DISABLED if busy else tk.NORMAL)
+            for check in self._tool_checks.values():
+                check.configure(state=tk.DISABLED if busy else tk.NORMAL)
 
     def start_pc_audit(self) -> None:
         if self._busy:
@@ -588,7 +1256,7 @@ class TriageApp:
             try:
                 pc_audit = inspect_local_pc()
                 ai_summary = ""
-                if llm_url:
+                if llm_url and self._llm_ok and model:
                     self.root.after(
                         0,
                         lambda: self.status_var.set(f"내 PC 점검 완료 — LLM({model}) 분석 중..."),
@@ -670,11 +1338,13 @@ class TriageApp:
 
         self._set_text(
             self.txt_ai,
-            ai_summary or "[LLM 미연결 — 내 PC 점검 표만 생성되었습니다.]",
+            self._compose_ai_tab_text(
+                pc_audit, None, ai_summary or "[LLM 미연결 — 내 PC 점검 표만 생성되었습니다.]"
+            ),
         )
         self._set_text(self.txt_pc, "\n".join(lines))
         self._set_text(self.txt_json, json.dumps(pc_audit, ensure_ascii=False, indent=2))
-        self.notebook.select(4)
+        self.notebook.select(self.txt_pc.master)
         self.status_var.set(
             f"내 PC 점검 완료: 외부 포트 {pc_audit['exposed_ports_count']}개, 시작항목 {len(pc_audit['startup_registry']) + len(pc_audit['startup_files'])}개"
         )
@@ -733,6 +1403,7 @@ class TriageApp:
             self._watch_active = False
             self.btn_watch.set_text(self._t("btn_watch"))
             self.btn_watch.set_override_fill(None)
+            self.watch_status_var.set("")
             self.status_var.set("폴더 감시가 중지되었습니다.")
             _LOG.info("Folder watch stopped")
             return
@@ -755,6 +1426,7 @@ class TriageApp:
         self._watch_active = True
         self.btn_watch.set_text(self._t("btn_watch_stop"))
         self.btn_watch.set_override_fill(self.colors["success"])
+        self.watch_status_var.set(self._t("watch_active").format(folder=watch_path.name))
         self.status_var.set(f"실시간 폴더 감시 중: {watch_path} (새 실행/스크립트 자동 스캔)")
         _LOG.info("Folder watch started: %s", watch_path)
         self.root.after(3000, self._poll_watch_dir)
@@ -780,7 +1452,12 @@ class TriageApp:
             target = new_files[0]
             self.file_var.set(str(target))
             self.status_var.set(f"[폴더 감시] 새 파일 감지 -> 자동 분석: {target.name}")
-            self.start_analysis(use_llm=True)
+            use_ai = bool(
+                self._llm_ok
+                and self.llm_url_var.get().strip()
+                and self.model_var.get().strip()
+            )
+            self.start_analysis(use_llm=use_ai)
 
         if self._watch_active:
             self.root.after(3000, self._poll_watch_dir)
@@ -873,11 +1550,13 @@ class TriageApp:
         self._last_folder_text = "\n".join(lines)
         self._set_text(
             self.txt_ai,
-            ai_summary or "[LLM 미연결 — 폴더 점검 표만 생성되었습니다.]",
+            self._compose_ai_tab_text(
+                audit, None, ai_summary or "[LLM 미연결 — 폴더 점검 표만 생성되었습니다.]"
+            ),
         )
         self._set_text(self.txt_folder, self._last_folder_text)
         self._set_text(self.txt_json, json.dumps(audit, ensure_ascii=False, indent=2))
-        self.notebook.select(3)
+        self.notebook.select(self.txt_folder.master)
         self.status_var.set(
             f"폴더 점검 완료: 앱 {len(app_items)}개(주의 {audit.get('app_flagged_count', 0)}) / 전체 {audit['scanned_count']}개"
         )
@@ -926,13 +1605,17 @@ class TriageApp:
         diff_lines.append("\n" + "=" * 72 + "\n")
 
         self._set_text(self.txt_folder, "\n".join(diff_lines) + self._last_folder_text)
-        self.notebook.select(3)
+        self.notebook.select(self.txt_folder.master)
         self.status_var.set(
             f"JSON 비교 완료: 신규 {len(diff['new_flagged'])} / 해결 {len(diff['resolved'])} / 변화 {len(diff['changed'])}"
         )
 
     def start_analysis(self, *, use_llm: bool) -> None:
         if self._busy:
+            return
+        enabled_tools = self._enabled_tools_list()
+        if not enabled_tools:
+            messagebox.showwarning(self._t("tool_title"), self._t("tool_none_selected"))
             return
         raw_path = self.file_var.get().strip().strip('"')
         if not raw_path:
@@ -943,29 +1626,54 @@ class TriageApp:
             messagebox.showerror("오류", f"파일을 찾을 수 없습니다:\n{target}")
             return
 
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
         self._set_busy(True)
-        self.status_var.set(f"정적 분석 중: {target.name} ...")
+        self.status_var.set(self._t("pipeline_ready"))
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
+        executable_paths = {
+            name: variable.get().strip() for name, variable in self.tool_path_vars.items()
+        }
+        yara_rules_path = self.yara_rules_path_var.get().strip()
+        self._persist_settings()
+
+        def _progress(name: str, index: int, total: int) -> None:
+            self.root.after(
+                0,
+                lambda n=name, i=index, count=total: self.status_var.set(
+                    self._t("pipeline_running").format(
+                        current=i, total=count, name=n.upper()
+                    )
+                ),
+            )
 
         def _worker() -> None:
             try:
-                report = analyze_file(target)
-                self.root.after(
-                    0,
-                    lambda: self.status_var.set(f"REA v6.8.0 정밀 검사 중: {target.name} ..."),
+                analysis = run_selected_pipeline(
+                    target,
+                    enabled_tools,
+                    executable_paths,
+                    yara_rules_path,
+                    progress_callback=_progress,
+                    cancel_event=cancel_event,
                 )
-                rea_data = run_rea_inspection(target)
+                report = analysis["report"]
+                rea_data = analysis["rea"]
                 report["rea"] = self._summarize_rea_for_llm(rea_data)
                 ai_text = ""
-                if use_llm and llm_url:
+                if cancel_event.is_set():
+                    ai_text = "[사용자에 의해 분석이 중지되었습니다.]"
+                elif use_llm and llm_url and model:
                     self.root.after(
                         0,
                         lambda: self.status_var.set(f"로컬 LLM({model}) 분석 요청 중..."),
                     )
                     ai_text = query_local_llm(report, base_url=llm_url, model=model)
+                elif use_llm and not model:
+                    ai_text = "[모델명이 비어 있습니다 — '설정 · AI' 탭에서 모델을 입력하거나 선택하세요.]"
                 elif not use_llm:
-                    ai_text = "[정적 + REA 분석만 실행됨 — AI 요약을 보려면 상단의 '정적 + REA + AI'를 누르세요.]"
+                    ai_text = "[정적 파이프라인 실행 완료 — AI 요약을 보려면 '정적+AI'를 누르세요.]"
                 self.root.after(0, lambda: self._render_results(report, rea_data, ai_text))
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self._on_error(str(e)))
@@ -995,37 +1703,92 @@ class TriageApp:
             summary["tls_callbacks"] = lc.get("tls_callbacks") or lc.get("callbacks") or []
         return summary
 
-    def _render_results(self, report: dict, rea_data: dict, ai_text: str) -> None:
+    def _render_results(
+        self,
+        report: dict,
+        rea_data: dict,
+        ai_text: str,
+        *,
+        record_history: bool = True,
+    ) -> None:
+        self._cancel_event = None
         self._last_report = report
         self._last_ai_text = ai_text
+        self._last_rea_data = rea_data
 
-        b = report.get("binary", {})
-        p = report.get("packer", {})
-        s = report.get("symbols", {})
-
-        fmt = f"{b.get('format', '-')} / {b.get('architecture', '-')} ({b.get('bitness', '-')}bit)"
-        packed_txt = "패킹 의심" if p.get("likely_packed") else "정상 범위"
-        packer_name = p.get("packer") or "없음"
-        ent = p.get("entropy", "-")
-        score = s.get("risk_score", 0)
-
+        overall = compute_overall_triage_summary(report)
+        trusted = is_trusted_hash(str(report.get("sha256") or ""))
         t = self.colors
-        self.meta_labels["format"].configure(text=fmt, fg=t["fg"])
-        self.meta_labels["packer"].configure(
-            text=f"{packed_txt} ({packer_name}, 엔트로피 {ent})",
-            fg=t["warn"] if p.get("likely_packed") else t["fg"],
-        )
-        risk_color = t["danger"] if score >= 15 else (t["warn"] if score >= 5 else t["success"])
-        self.meta_labels["risk"].configure(text=f"{score} 점", fg=risk_color)
-        self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
-        _LOG.info("File analyzed: %s (risk=%s)", report.get("file"), score)
+        if overall["decepticon_ran"]:
+            b = report.get("binary", {})
+            p = report.get("packer", {})
+            fmt = f"{b.get('format', '-')} / {b.get('architecture', '-')} ({b.get('bitness', '-')}bit)"
+            packed_txt = "패킹 의심" if p.get("likely_packed") else "정상 범위"
+            packer_name = p.get("packer") or "없음"
+            ent = p.get("entropy", "-")
+            self.meta_labels["format"].configure(text=fmt, fg=t["fg"])
+            self.meta_labels["packer"].configure(
+                text=f"{packed_txt} ({packer_name}, 엔트로피 {ent})",
+                fg=t["warn"] if p.get("likely_packed") else t["fg"],
+            )
+            risk_head = f"{overall['risk_score']}점"
+        else:
+            self.meta_labels["format"].configure(text="건너뜀 (-)", fg=t["muted"])
+            self.meta_labels["packer"].configure(text="건너뜀 (-)", fg=t["muted"])
+            risk_head = "건너뜀 (-)"
 
-        self._set_text(self.txt_ai, ai_text)
-        self._set_text(self.txt_static, self._format_static_detail(report))
+        trust_tag = " [신뢰 예외]" if trusted else ""
+        risk_summary = (
+            f"{risk_head} | YARA {overall['yara_matches']} · "
+            f"CAPA {overall['capa_rules']} · FLOSS {overall['floss_obfuscated']}{trust_tag}"
+        )
+        sev = overall["severity"]
+        risk_color = (
+            t["success"]
+            if trusted
+            else (t["danger"] if sev == "high" else (t["warn"] if sev == "medium" else t["success"]))
+        )
+        self.meta_labels["risk"].configure(text=risk_summary, fg=risk_color)
+        self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
+        _LOG.info("File analyzed: %s (severity=%s, trusted=%s)", report.get("file"), sev, trusted)
+
+        self._set_text(self.txt_ai, self._compose_ai_tab_text(report, rea_data, ai_text))
+        self._set_text(
+            self.txt_static,
+            self._format_static_detail(report) if overall["decepticon_ran"] else "[Decepticon 정적 분석 건너뜀]",
+        )
         self._set_text(self.txt_rea, json.dumps(rea_data, ensure_ascii=False, indent=2))
+        for name, tool_result in report.get("tools", {}).items():
+            if name in self.tool_result_texts:
+                self._set_text(
+                    self.tool_result_texts[name],
+                    format_extension_tool_display(name, tool_result),
+                )
+        pipeline = report.get("pipeline", {})
+        self._set_text(
+            self.tool_result_texts["pipeline"],
+            json.dumps(pipeline, ensure_ascii=False, indent=2),
+        )
         self._set_text(self.txt_json, json.dumps(report, ensure_ascii=False, indent=2))
 
-        self.status_var.set(f"분석 완료: {report.get('file')}")
+        stages = pipeline.get("stages", [])
+        successful = sum(stage.get("status") == "ok" for stage in stages)
+        elapsed = pipeline.get("duration_seconds", 0.0)
+        msg_key = "pipeline_cancelled" if pipeline.get("cancelled") else "pipeline_complete"
+        self.status_var.set(
+            self._t(msg_key).format(
+                completed=successful,
+                total=len(stages),
+                elapsed=elapsed,
+            )
+        )
+        self.tool_results_notebook.select(self.tool_result_frames["pipeline"])
+        self.notebook.select(self.tool_results_frame)
+        if record_history:
+            try:
+                record_recent_history(report, ai_text)
+            except OSError:
+                pass
         self._set_busy(False)
         self.check_llm_health()
 
@@ -1063,9 +1826,21 @@ class TriageApp:
 
     def _on_error(self, msg: str) -> None:
         _LOG.error("GUI error: %s", msg)
+        self._cancel_event = None
         self._set_busy(False)
         self.status_var.set(f"오류 발생: {msg}")
         messagebox.showerror("분석 오류", msg)
+
+    def _default_report_filename(self) -> str:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        report = self._last_report or {}
+        if "items" in report:
+            root_name = Path(str(report.get("root") or "folder")).name or "folder"
+            return f"folder_audit_{root_name}_{stamp}.json"
+        if report.get("kind") == "local_pc_audit":
+            return f"pc_audit_{stamp}.json"
+        stem = Path(str(report.get("file") or "target")).stem or "target"
+        return f"triage_{stem}_{stamp}.json"
 
     def save_report(self) -> None:
         if not self._last_report:
@@ -1073,6 +1848,7 @@ class TriageApp:
             return
         path = filedialog.asksaveasfilename(
             title="분석 결과 저장",
+            initialfile=self._default_report_filename(),
             defaultextension=".json",
             filetypes=[
                 ("JSON 파일", "*.json"),
@@ -1085,52 +1861,98 @@ class TriageApp:
             return
         out = Path(path)
         ext = out.suffix.lower()
-        if ext == ".html":
-            out.write_text(render_html_report(self._last_report, self._last_ai_text), encoding="utf-8")
-        elif ext == ".md":
-            out.write_text(render_markdown_report(self._last_report, self._last_ai_text), encoding="utf-8")
-        elif ext == ".txt":
-            text = (
-                f"파일: {self._last_report.get('file')}\n"
-                f"SHA-256: {self._last_report.get('sha256')}\n\n"
-                f"[AI 요약]\n{self._last_ai_text}\n\n"
-                f"[정적 상세]\n{self._format_static_detail(self._last_report)}\n"
-            )
-            out.write_text(text, encoding="utf-8")
-        else:
-            if "app_items" in self._last_report and "items" in self._last_report:
-                stem = out.with_suffix("")
-                all_path = Path(f"{stem}_전체.json")
-                app_path = Path(f"{stem}_앱전용.json")
-                all_payload = {
+        try:
+            if ext == ".html":
+                written = export_html_bundle(out, self._last_report, self._last_ai_text)
+                if len(written) > 1:
+                    self.status_var.set(
+                        f"대용량 분할 웹 저장 완료: {written[0].name} 외 {len(written) - 1}개 파트"
+                    )
+                else:
+                    self.status_var.set(f"저장 완료: {out}")
+                if messagebox.askyesno("HTML 저장 완료", f"웹 보고서를 저장했습니다.\n{written[0]}\n\n브라우저로 바로 열까요?"):
+                    if os.name == "nt":
+                        os.startfile(str(written[0]))  # type: ignore[attr-defined]
+                return
+            elif ext == ".md":
+                md_bytes = render_markdown_report(self._last_report, self._last_ai_text).encode("utf-8")
+                write_atomic_bytes(out, md_bytes)
+            elif ext == ".txt":
+                guidance = build_actionable_guidance(self._last_report, getattr(self, "_last_rea_data", None))
+                if "items" in self._last_report:
+                    text = (
+                        f"{guidance}\n\n"
+                        f"[AI 요약]\n{self._last_ai_text}\n\n"
+                        f"{self.txt_folder.get('1.0', 'end').strip()}\n"
+                    )
+                elif self._last_report.get("kind") == "local_pc_audit":
+                    text = (
+                        f"{guidance}\n\n"
+                        f"[AI 요약]\n{self._last_ai_text}\n\n"
+                        f"{self.txt_pc.get('1.0', 'end').strip()}\n"
+                    )
+                else:
+                    static_part = (
+                        self._format_static_detail(self._last_report)
+                        if "symbols" in self._last_report
+                        else "[Decepticon 정적 분석 건너뜀]"
+                    )
+                    text = (
+                        f"파일: {self._last_report.get('file')}\n"
+                        f"SHA-256: {self._last_report.get('sha256')}\n\n"
+                        f"{guidance}\n\n"
+                        f"[AI 요약]\n{self._last_ai_text}\n\n"
+                        f"[정적 상세]\n{static_part}\n\n"
+                        f"[REA 정밀 검사]\n{self.txt_rea.get('1.0', 'end').strip()}\n"
+                    )
+                    if self._last_report.get("tools"):
+                        text += "\n[도구별 결과]\n"
+                        text += json.dumps(self._last_report["tools"], ensure_ascii=False, indent=2)
+                    if self._last_report.get("pipeline"):
+                        text += "\n\n[5개 도구 실행 경과]\n"
+                        text += json.dumps(self._last_report["pipeline"], ensure_ascii=False, indent=2)
+                write_atomic_bytes(out, text.encode("utf-8"))
+            else:
+                if "app_items" in self._last_report and "items" in self._last_report:
+                    stem = out.with_suffix("")
+                    all_path = Path(f"{stem}_전체.json")
+                    app_path = Path(f"{stem}_앱전용.json")
+                    all_payload = {
+                        "report": self._last_report,
+                        "ai_summary": self._last_ai_text,
+                    }
+                    app_only_report = {
+                        "root": self._last_report.get("root"),
+                        "scanned_count": self._last_report.get("app_scanned_count"),
+                        "flagged_count": self._last_report.get("app_flagged_count"),
+                        "items": self._last_report.get("app_items", []),
+                    }
+                    app_payload = {
+                        "report": app_only_report,
+                        "ai_summary": self._last_ai_text,
+                    }
+                    write_atomic_bytes(
+                        all_path,
+                        json.dumps(all_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+                    )
+                    write_atomic_bytes(
+                        app_path,
+                        json.dumps(app_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+                    )
+                    self.status_var.set(f"2개 파일 저장 완료: {app_path.name} / {all_path.name}")
+                    return
+                payload = {
                     "report": self._last_report,
                     "ai_summary": self._last_ai_text,
                 }
-                app_only_report = {
-                    "root": self._last_report.get("root"),
-                    "scanned_count": self._last_report.get("app_scanned_count"),
-                    "flagged_count": self._last_report.get("app_flagged_count"),
-                    "items": self._last_report.get("app_items", []),
-                }
-                app_payload = {
-                    "report": app_only_report,
-                    "ai_summary": self._last_ai_text,
-                }
-                all_path.write_text(
-                    json.dumps(all_payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                write_atomic_bytes(
+                    out,
+                    json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
                 )
-                app_path.write_text(
-                    json.dumps(app_payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                self.status_var.set(f"2개 파일 저장 완료: {app_path.name} / {all_path.name}")
-                return
-            payload = {
-                "report": self._last_report,
-                "ai_summary": self._last_ai_text,
-            }
-            out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            _LOG.error("Save failed: %s", exc)
+            messagebox.showerror("저장 오류", f"결과를 저장하지 못했습니다:\n{exc}")
+            return
         self.status_var.set(f"저장 완료: {out}")
 
     def clear_results(self) -> None:
@@ -1145,6 +1967,8 @@ class TriageApp:
         self._set_text(self.txt_folder, "")
         self._set_text(self.txt_pc, "")
         self._set_text(self.txt_json, "")
+        for text_widget in self.tool_result_texts.values():
+            self._set_text(text_widget, "")
         self.status_var.set("초기화되었습니다.")
 
 

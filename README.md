@@ -1,31 +1,35 @@
-# Decepticon + REA Triage GUI v0.2
+# Static_Triage-GUI v0.3 — 5-Tool Security Inspection Suite
 
-[한국어 (Korean)](./README.ko.md) · **Powered by [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea)**
+[한국어 (Korean)](./README.ko.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 
-A lightweight pure **Python 3.12 + Tkinter** GUI for local static binary/script triage, folder auditing, PC baseline checks, and optional local OpenAI-compatible LLM summarization.
-Requires **zero third-party Python packages** and automatically discovers upstream `Decepticon` and `REA` repositories placed in local subfolders (`Decepticon/`, `rea/`) or sibling directories.
+A lightweight pure **Python 3.12 + Tkinter** security inspection GUI that **unifies 5 open-source reversing and malware-triage tools (Decepticon, REA, CAPA, FLOSS, and YARA)** into one sequential pipeline:
+**Metadata/Packer (Decepticon) → PE Hardening/Certs (REA) → Capabilities (CAPA) → Obfuscated Strings (FLOSS) → Signature Rules (YARA)**.
+Requires **zero third-party Python packages** or Docker, works offline on low-spec PCs, and discovers the 5 tool folders automatically.
 
 ![Decepticon + REA Triage GUI](./assets/screenshot.png)
 
 ## Key Features
 
-- **Functional Ribbon UI**: `File Triage`, `Folder Audit`, `PC · Watch`, and `Settings · AI` tabs with **15 languages**, **5 themes**, **8px rounded buttons**, `F11` full screen, windowless `Start_GUI.vbs`, and daily `logs/`.
-- **Folder Audit & Diff**: `.gitignore` and source/config-only filters, **previous JSON comparison (Diff)**, and offline **HTML / Markdown / JSON** report export.
+- **Functional Ribbon UI**: `Control Panel`, `File Triage`, `Folder Audit`, `PC · Watch`, and `Settings · AI` tabs with **15 languages**, **5 themes**, **8px rounded buttons**, `F11` full screen, windowless `Start_GUI.vbs`, and daily `logs/`.
+- **Five-Tool Control Panel & Sequential Pipeline**: Toggle Decepticon, REA, CAPA, FLOSS, and YARA and manage collapsible paths in **Control Panel**. Settings persist and apply across **File Triage** and **Watch Folder**, with mid-run cancellation (`Stop`) and per-stage summaries.
+- **Folder Audit & Responsive Split Web Export**: `.gitignore` and source/config-only filters, **previous JSON comparison (Diff)**, atomic verified writes, and offline **HTML (Portrait A4 / Landscape A4 / Full-Width, auto-split for large reports) / Markdown / JSON / TXT** export.
 - **Local LLM Auto-Detection**: Auto-discovers installed models via `/v1/models` (Ollama `11434/v1`, `llama-server`, LM Studio) plus CLI exit codes (`--fail-on-secret`, `--fail-on-risk`).
 
 ## Directory Layout
 
 ```text
-Decepticon-Triage-GUI/
-├─ triage_gui.py              # Tkinter GUI (1024x768 compatible, 8px rounded UI)
-├─ local_triage.py            # Static/folder/PC/LLM engine with auto-discovery
-├─ theme.py / i18n.py         # 5 themes, 15 languages, settings.json persistence
-├─ Decepticon_보조분석_GUI.bat / Start_GUI.vbs
-├─ setup_repos.bat            # Helper script to clone Decepticon & REA
-├─ start_llm_example.bat      # Example llama-server GGUF launcher
-├─ Decepticon/                # Cloned upstream repo (BitterSecurity/Decepticon)
-└─ rea/                       # Cloned upstream repo (morluto/rea, optional)
+Static-Analysis-Tool/
+├─ capa-master/
+├─ Decepticon-main/
+├─ Static_Triage-GUI/
+├─ flare-floss-master/
+├─ rea-main/
+└─ yara-master/
 ```
+
+Place the GUI and the five repository folders under one parent directory as shown; the GUI auto-detects them there. If the repositories are elsewhere, choose their containing folder under **Repository search folder** in **More Tools**, then click **Find folders**. Search is limited to that selected folder; it does not scan entire drives. The selected location is saved in settings.
+
+CAPA/FLOSS/YARA CLI executables must be prepared separately. Auto-detection checks PATH and common build/virtual-environment locations inside discovered repositories; set the executable path manually if needed. The GUI does not install or download tools. YARA requires `.yar`/`.yara` rule files to scan.
 
 ## Auto-Discovery Order
 
@@ -40,6 +44,11 @@ Decepticon-Triage-GUI/
    - `REA_ENTRY_PATH` environment variable
    - `./rea/scripts/rea.mjs` / `./rea-main/scripts/rea.mjs`
    - `../rea/scripts/rea.mjs` / `../rea-main/scripts/rea.mjs`
+
+3. **Five analysis repositories**
+   - Check the GUI's parent and its own folder for the standard repository names first.
+   - For repositories elsewhere, search up to six levels below a folder selected in **More Tools**.
+   - Entire drives are not scanned automatically.
 
 ## Quick Start
 
@@ -58,7 +67,7 @@ Decepticon-Triage-GUI/
 
 ## Local LLM Setup (Optional)
 
-All **static analysis, folder auditing, PC baseline checks, and REA inspection** work without any LLM.
+All **static analysis, folder auditing, PC baseline checks, and REA inspection** work without any LLM. Extension tools are available when their CLI executables are configured.
 To enable AI triage summaries, choose either option below:
 
 ### Option 1 — Ollama (Easiest, Recommended)
@@ -76,7 +85,14 @@ Docker Desktop is only required if you also want to run the full `Decepticon` co
 - **Official Docker Desktop Download**: https://www.docker.com/products/docker-desktop/
 - **No sign-up or login required**: On first launch, click **Continue without signing in** (or **Skip**) to run local containers and pull public images without an account *(anonymous Docker Hub pulls allow up to 100 pulls per 6 hours per IP; free for personal, open-source, and small-business use)*.
 
-## License
+## License & Disclaimer
 
-- Distributed under the Apache License 2.0 ([LICENSE](./LICENSE)).
-- See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for upstream project attributions.
+- This GUI wrapper is distributed under the **Apache License 2.0** ([LICENSE](./LICENSE)).
+- Integrated 5 open-source tools (all permissive licenses, compatible with Apache 2.0):
+  - **Decepticon**: Apache License 2.0
+  - **REA (`rea-agents`)**: MIT License
+  - **FLARE CAPA**: Apache License 2.0
+  - **FLARE FLOSS**: Apache License 2.0
+  - **YARA**: BSD-3-Clause License
+- See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full copyright notices and attribution.
+- **Disclaimer**: This tool and all analysis outputs/guidance are provided **"AS IS"** as advisory static indicators only. Final decisions and responsibility for executing, deleting, blocking, or distributing files rest solely with the user.

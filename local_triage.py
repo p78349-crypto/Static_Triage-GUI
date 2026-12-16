@@ -17,10 +17,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import winreg
@@ -65,6 +68,1189 @@ def _resolve_reversing_dir() -> Path:
 
 REA_ENTRY = _resolve_rea_entry()
 REVERSING_DIR = _resolve_reversing_dir()
+
+TOOL_NAMES = ("capa", "floss", "yara")
+ALL_PIPELINE_TOOLS = ("decepticon", "rea", "capa", "floss", "yara")
+HTML_SPLIT_MAX_BYTES = 2 * 1024 * 1024
+HTML_SPLIT_MAX_ITEMS = 300
+SAFE_COPY_MAX_BYTES = 200 * 1024 * 1024
+TRUSTED_HASHES_PATH = _BASE_DIR / "logs" / "trusted_hashes.json"
+RECENT_HISTORY_PATH = _BASE_DIR / "logs" / "recent_history.json"
+_TOOL_REPOSITORY_NAMES = {
+    "decepticon": ("decepticon", "decepticon-main"),
+    "rea": ("rea", "rea-main"),
+    "capa": ("capa", "capa-master"),
+    "floss": ("floss", "flare-floss", "flare-floss-master"),
+    "yara": ("yara", "yara-master"),
+}
+ANALYSIS_REPOSITORY_NAMES = tuple(_TOOL_REPOSITORY_NAMES)
+_SKIP_REPOSITORY_SEARCH_DIRS = {
+    ".git",
+    ".venv",
+    "build",
+    "dist",
+    "node_modules",
+    "venv",
+    "__pycache__",
+}
+_TOOL_COMMANDS = {
+    "capa": ("capa", "capa.exe", "capa"),
+    "floss": ("floss", "floss.exe", "floss"),
+    "yara": ("yara", "yara.exe", "yara"),
+}
+_TOOL_TIMEOUT_SECONDS = 180
+
+
+def discover_tool_repositories(
+    search_root: str | Path | None = None,
+) -> dict[str, str]:
+    """Find the five analysis repositories beside the GUI or under a chosen folder."""
+    names_to_tools = {
+        repo_name: tool_name
+        for tool_name, repo_names in _TOOL_REPOSITORY_NAMES.items()
+        for repo_name in repo_names
+    }
+    found: dict[str, str] = {}
+
+    def _record(path: Path) -> None:
+        tool_name = names_to_tools.get(path.name.lower())
+        if tool_name and tool_name not in found:
+            found[tool_name] = str(path.resolve())
+
+    if search_root is None or not str(search_root).strip():
+        roots = (_BASE_DIR.parent, _BASE_DIR)
+        for root in roots:
+            _record(root)
+            if not root.is_dir():
+                continue
+            for child in sorted(root.iterdir(), key=lambda item: item.name.lower()):
+                if child.is_dir():
+                    _record(child)
+        return found
+
+    root = Path(search_root).expanduser()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Repository search folder not found: {root}")
+    root = root.resolve()
+    _record(root)
+
+    for current, dirnames, _ in os.walk(root):
+        current_path = Path(current)
+        depth = len(current_path.relative_to(root).parts)
+        dirnames[:] = sorted(
+            (name for name in dirnames if name.lower() not in _SKIP_REPOSITORY_SEARCH_DIRS),
+            key=str.lower,
+        )
+        for dirname in tuple(dirnames):
+            child = current_path / dirname
+            if child.name.lower() in names_to_tools:
+                _record(child)
+                dirnames.remove(dirname)
+        if depth >= 6:
+            dirnames.clear()
+    return found
+
+
+def configure_analysis_repositories(repository_dirs: dict[str, str | Path]) -> None:
+    """Point the built-in Decepticon and REA integrations at discovered checkouts."""
+    global REA_ENTRY, REVERSING_DIR
+
+    rea_dir = repository_dirs.get("rea")
+    rea_entry = Path(rea_dir) / "scripts" / "rea.mjs" if rea_dir else None
+    REA_ENTRY = rea_entry if rea_entry and rea_entry.is_file() else _resolve_rea_entry()
+
+    decepticon_dir = repository_dirs.get("decepticon")
+    reversing_dir = (
+        Path(decepticon_dir)
+        / "packages"
+        / "decepticon"
+        / "decepticon"
+        / "tools"
+        / "reversing"
+        if decepticon_dir
+        else None
+    )
+    REVERSING_DIR = (
+        reversing_dir
+        if reversing_dir and (reversing_dir / "binary.py").is_file()
+        else _resolve_reversing_dir()
+    )
+
+
+def discover_tool_executables(
+    search_root: str | Path | None = None,
+    repository_dirs: dict[str, str | Path] | None = None,
+) -> dict[str, str]:
+    """Find configured tools, PATH installations, or local build outputs."""
+    discovered_repositories = discover_tool_repositories(search_root)
+    discovered_repositories.update(repository_dirs or {})
+    project_dirs = {
+        name: Path(discovered_repositories.get(name, _BASE_DIR.parent / default_dir))
+        for name, default_dir in (
+            ("capa", "capa-master"),
+            ("floss", "flare-floss-master"),
+            ("yara", "yara-master"),
+        )
+    }
+    candidates_by_tool = {
+        "capa": (
+            Path("dist") / "capa.exe",
+            Path(".venv") / "Scripts" / "capa.exe",
+            Path("venv") / "Scripts" / "capa.exe",
+            Path("Scripts") / "capa.exe",
+            Path("capa.exe"),
+        ),
+        "floss": (
+            Path("dist") / "floss.exe",
+            Path(".venv") / "Scripts" / "floss.exe",
+            Path("venv") / "Scripts" / "floss.exe",
+            Path("Scripts") / "floss.exe",
+            Path("floss.exe"),
+        ),
+        "yara": (
+            Path("yara.exe"),
+            Path("build") / "yara.exe",
+            Path("windows") / "x64" / "Release" / "yara.exe",
+            Path("windows") / "vs2019" / "x64" / "Release" / "yara.exe",
+            Path("windows") / "vs2022" / "x64" / "Release" / "yara.exe",
+            Path("windows") / "vs2019" / "yara" / "x64" / "Release" / "yara.exe",
+            Path("windows") / "vs2022" / "yara" / "x64" / "Release" / "yara.exe",
+        ),
+    }
+    discovered: dict[str, str] = {}
+    for name, (env_key, *commands) in _TOOL_COMMANDS.items():
+        configured = os.environ.get(f"{env_key.upper()}_EXE", "").strip()
+        configured_path = Path(configured).expanduser() if configured else None
+        if configured_path and configured_path.is_file():
+            discovered[name] = str(configured_path.resolve())
+            continue
+        on_path = shutil.which(commands[0])
+        if on_path:
+            discovered[name] = str(Path(on_path).resolve())
+            continue
+        for relative in candidates_by_tool[name]:
+            candidate = project_dirs[name] / relative
+            if candidate.is_file():
+                discovered[name] = str(candidate.resolve())
+                break
+    return discovered
+
+
+def _resolve_tool_executable(name: str, configured_path: str) -> Path | None:
+    if name not in _TOOL_COMMANDS:
+        raise ValueError(f"Unknown analysis tool: {name}")
+    raw_path = configured_path.strip()
+    if raw_path:
+        candidate = Path(raw_path).expanduser()
+        return candidate.resolve() if candidate.is_file() else None
+    discovered = discover_tool_executables(None, None).get(name)
+    return Path(discovered) if discovered else None
+
+
+def _tool_version(executable: Path) -> tuple[str, str]:
+    try:
+        proc = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", str(exc)
+    version = (proc.stdout or proc.stderr).strip()
+    if proc.returncode != 0:
+        return version, f"version command exited with code {proc.returncode}"
+    return version, ""
+
+
+def _run_subprocess_cancellable(
+    args: list[str],
+    *,
+    timeout: int,
+    cwd: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int | None, str, str, str]:
+    """Run subprocess with optional cancellation via Popen."""
+    if cancel_event is None:
+        try:
+            proc = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                cwd=cwd,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return proc.returncode, proc.stdout, proc.stderr, ""
+        except subprocess.TimeoutExpired as exc:
+            stderr = (
+                exc.stderr.decode(errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            return None, "", stderr, "timeout"
+        except OSError as exc:
+            return None, "", str(exc), "error"
+
+    if cancel_event.is_set():
+        return None, "", "", "cancelled"
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        return None, "", str(exc), "error"
+
+    deadline = time.monotonic() + timeout
+    while True:
+        if cancel_event.is_set():
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return None, "", "", "cancelled"
+        ret = proc.poll()
+        if ret is not None:
+            stdout, stderr = proc.communicate()
+            return ret, stdout or "", stderr or "", ""
+        if time.monotonic() >= deadline:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return None, "", "", "timeout"
+        time.sleep(0.1)
+
+
+def _execute_extension_tool(
+    name: str,
+    target: Path,
+    executable_path: str,
+    yara_rules_path: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    if name not in _TOOL_COMMANDS:
+        raise ValueError(f"Unknown analysis tool: {name}")
+
+    result: dict[str, Any] = {
+        "status": "not_configured",
+        "executable": "",
+        "version": "",
+        "summary": "",
+    }
+    executable = _resolve_tool_executable(name, executable_path)
+    if executable is None:
+        result["summary"] = (
+            f"Executable not found. Configure a valid {name} executable path."
+            if executable_path.strip()
+            else f"{name} executable not found. Configure its path or add it to PATH."
+        )
+        return result
+    result["executable"] = str(executable)
+
+    version, version_error = _tool_version(executable)
+    if version:
+        result["version"] = version
+    if version_error:
+        result["version_error"] = version_error
+
+    target_path = str(target.resolve())
+    if name == "capa":
+        args = [str(executable), "--json", target_path]
+    elif name == "floss":
+        args = [str(executable), "--quiet", "--json", target_path]
+    else:
+        rules_dir = Path(yara_rules_path).expanduser() if yara_rules_path.strip() else None
+        if rules_dir is None or not rules_dir.is_dir():
+            result["summary"] = "YARA rules folder is not configured or does not exist."
+            return result
+        rule_files = sorted(
+            (
+                path.resolve()
+                for path in rules_dir.rglob("*")
+                if path.is_file() and path.suffix.lower() in {".yar", ".yara"}
+            ),
+            key=lambda path: str(path).lower(),
+        )
+        if not rule_files:
+            result["summary"] = f"No .yar or .yara rule files found in {rules_dir}."
+            return result
+        result["rule_files"] = [str(path) for path in rule_files]
+        args = [str(executable)]
+        args.extend(str(path) for path in rule_files)
+        args.append(target_path)
+
+    if cancel_event is not None and cancel_event.is_set():
+        result["status"] = "cancelled"
+        result["summary"] = "Cancelled by user."
+        return result
+
+    returncode, raw_stdout, raw_stderr, err_kind = _run_subprocess_cancellable(
+        args,
+        timeout=_TOOL_TIMEOUT_SECONDS,
+        cwd=str(Path(yara_rules_path).resolve()) if name == "yara" else None,
+        cancel_event=cancel_event,
+    )
+    if err_kind == "cancelled":
+        result["status"] = "cancelled"
+        result["summary"] = "Cancelled by user."
+        return result
+    if err_kind == "timeout":
+        result["status"] = "timeout"
+        result["summary"] = f"Analysis exceeded {_TOOL_TIMEOUT_SECONDS} seconds."
+        if raw_stderr.strip():
+            result["stderr"] = raw_stderr.strip()
+        return result
+    if err_kind == "error" or returncode is None:
+        result["status"] = "error"
+        result["summary"] = raw_stderr.strip() or "Failed to run tool."
+        return result
+
+    stdout = raw_stdout.strip()
+    stderr = raw_stderr.strip()
+    if stderr:
+        result["stderr"] = stderr
+    if returncode != 0:
+        result["status"] = "error"
+        result["returncode"] = returncode
+        result["summary"] = stderr or f"Tool exited with code {returncode}."
+        if stdout:
+            result["output"] = stdout
+        return result
+
+    result["status"] = "ok"
+    result["returncode"] = returncode
+    if name in {"capa", "floss"}:
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            result["status"] = "error"
+            result["summary"] = f"Could not parse {name} JSON output: {exc}"
+            result["output"] = stdout
+            return result
+        result["output"] = parsed
+        if name == "capa":
+            rule_matches = parsed.get("rules", {}) if isinstance(parsed, dict) else {}
+            result["summary"] = f"Completed; {len(rule_matches)} capability rule(s) matched."
+        else:
+            result["summary"] = "Completed; extracted strings are available in the tool results."
+    else:
+        matches = [line for line in stdout.splitlines() if line.strip()]
+        result["output"] = matches
+        result["summary"] = f"Completed; {len(matches)} YARA rule match(es)."
+    return result
+
+
+def _run_extension_tool(
+    name: str,
+    target: Path,
+    executable_path: str,
+    yara_rules_path: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    if cancel_event is None:
+        result = _execute_extension_tool(name, target, executable_path, yara_rules_path)
+    else:
+        result = _execute_extension_tool(
+            name, target, executable_path, yara_rules_path, cancel_event=cancel_event
+        )
+    result["duration_seconds"] = round(time.perf_counter() - started, 3)
+    return result
+
+
+def run_extension_tools(
+    target: Path,
+    selected_tools: list[str],
+    executable_paths: dict[str, str],
+    yara_rules_path: str,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Run selected static-analysis CLIs sequentially and retain structured results."""
+    if not target.is_file():
+        raise FileNotFoundError(f"Analysis target not found: {target}")
+    if not selected_tools:
+        raise ValueError("Select at least one extension tool.")
+    if any(name not in TOOL_NAMES for name in selected_tools):
+        unknown = [name for name in selected_tools if name not in TOOL_NAMES]
+        raise ValueError(f"Unknown analysis tools: {', '.join(unknown)}")
+
+    results: dict[str, Any] = {}
+    for index, name in enumerate(selected_tools, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            results[name] = {
+                "status": "cancelled",
+                "executable": "",
+                "version": "",
+                "summary": "Cancelled by user.",
+                "duration_seconds": 0.0,
+            }
+            continue
+        if progress_callback:
+            progress_callback(name, index, len(selected_tools))
+        if cancel_event is None:
+            results[name] = _run_extension_tool(
+                name,
+                target,
+                executable_paths.get(name, ""),
+                yara_rules_path,
+            )
+        else:
+            results[name] = _run_extension_tool(
+                name,
+                target,
+                executable_paths.get(name, ""),
+                yara_rules_path,
+                cancel_event=cancel_event,
+            )
+    return {"file": str(target), "tools": results}
+
+
+def run_selected_pipeline(
+    target: Path,
+    enabled_tools: list[str] | tuple[str, ...],
+    executable_paths: dict[str, str],
+    yara_rules_path: str,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    use_safe_copy: bool = True,
+) -> dict[str, Any]:
+    """Run enabled tools from the 5-tool pipeline in fixed order, recording skipped/cancelled stages."""
+    if not target.is_file():
+        raise FileNotFoundError(f"Analysis target not found: {target}")
+
+    enabled_set = [name for name in ALL_PIPELINE_TOOLS if name in set(enabled_tools)]
+    if not enabled_set:
+        raise ValueError("Select at least one analysis tool.")
+
+    stages: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    total_active = len(enabled_set)
+    active_step = 0
+    file_size = target.stat().st_size
+    file_sha256 = _sha256_file(target)
+
+    should_copy = (
+        use_safe_copy
+        and file_size <= SAFE_COPY_MAX_BYTES
+        and target.suffix.lower() not in {".js", ".mjs", ".cjs", ".asar"}
+    )
+
+    temp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    work_target = target
+    analysis_mode = "read_only_direct"
+    if should_copy:
+        try:
+            temp_ctx = tempfile.TemporaryDirectory(prefix="triage-copy-")
+            copied = Path(temp_ctx.name) / target.name
+            shutil.copy2(target, copied)
+            work_target = copied
+            analysis_mode = "safe_copy"
+        except OSError:
+            if temp_ctx is not None:
+                temp_ctx.cleanup()
+                temp_ctx = None
+            work_target = target
+            analysis_mode = "read_only_direct"
+
+    report: dict[str, Any] = {
+        "file": str(target),
+        "size_bytes": file_size,
+        "sha256": file_sha256,
+        "analysis_mode": analysis_mode,
+    }
+    rea_data: dict[str, Any] = {"available": False, "status": "skipped", "reason": "Skipped (disabled in Control Panel)"}
+    tools: dict[str, Any] = {}
+
+    try:
+        # 1) Decepticon
+        if "decepticon" not in enabled_set:
+            stages.append({
+                "name": "decepticon",
+                "status": "skipped",
+                "duration_seconds": 0.0,
+                "summary": "Skipped (disabled in Control Panel)",
+            })
+        elif cancel_event is not None and cancel_event.is_set():
+            stages.append({
+                "name": "decepticon",
+                "status": "cancelled",
+                "duration_seconds": 0.0,
+                "summary": "Cancelled by user.",
+            })
+        else:
+            active_step += 1
+            if progress_callback:
+                progress_callback("decepticon", active_step, total_active)
+            stage_started = time.perf_counter()
+            report = analyze_file(work_target)
+            report["file"] = str(target)
+            report["size_bytes"] = file_size
+            report["sha256"] = file_sha256
+            report["analysis_mode"] = analysis_mode
+            stages.append({
+                "name": "decepticon",
+                "status": "ok",
+                "duration_seconds": round(time.perf_counter() - stage_started, 3),
+                "summary": f"Risk {report.get('symbols', {}).get('risk_score', 0)}",
+            })
+
+        # 2) REA
+        if "rea" not in enabled_set:
+            stages.append({
+                "name": "rea",
+                "status": "skipped",
+                "duration_seconds": 0.0,
+                "summary": "Skipped (disabled in Control Panel)",
+            })
+        elif cancel_event is not None and cancel_event.is_set():
+            rea_data = {"available": False, "status": "cancelled", "reason": "Cancelled by user."}
+            stages.append({
+                "name": "rea",
+                "status": "cancelled",
+                "duration_seconds": 0.0,
+                "summary": "Cancelled by user.",
+            })
+        else:
+            active_step += 1
+            if progress_callback:
+                progress_callback("rea", active_step, total_active)
+            stage_started = time.perf_counter()
+            if cancel_event is None:
+                rea_data = run_rea_inspection(work_target)
+            else:
+                rea_data = run_rea_inspection(work_target, cancel_event=cancel_event)
+            if rea_data.get("cancelled"):
+                rea_status = "cancelled"
+            elif rea_data.get("available"):
+                rea_status = "ok"
+            else:
+                rea_status = "not_configured"
+            stages.append({
+                "name": "rea",
+                "status": rea_status,
+                "duration_seconds": round(time.perf_counter() - stage_started, 3),
+                "summary": rea_data.get("reason", f"{len(rea_data.get('checks', {}))} check(s)"),
+            })
+
+        # 3) CAPA, 4) FLOSS, 5) YARA
+        ext_enabled = [name for name in TOOL_NAMES if name in enabled_set]
+        if ext_enabled:
+            def _report_ext(name: str, _idx: int, _total: int) -> None:
+                nonlocal active_step
+                active_step += 1
+                if progress_callback:
+                    progress_callback(name, active_step, total_active)
+
+            ext_res = run_extension_tools(
+                work_target,
+                ext_enabled,
+                executable_paths,
+                yara_rules_path,
+                progress_callback=_report_ext,
+                cancel_event=cancel_event,
+            )
+            ext_tools = ext_res["tools"]
+        else:
+            ext_tools = {}
+
+        for name in TOOL_NAMES:
+            if name not in enabled_set:
+                tool_result = {
+                    "status": "skipped",
+                    "executable": "",
+                    "version": "",
+                    "summary": "Skipped (disabled in Control Panel)",
+                    "duration_seconds": 0.0,
+                }
+            else:
+                tool_result = ext_tools[name]
+            tools[name] = tool_result
+            stages.append({
+                "name": name,
+                "status": tool_result["status"],
+                "duration_seconds": tool_result.get("duration_seconds", 0.0),
+                "summary": tool_result.get("summary", ""),
+            })
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+    report["tools"] = tools
+    report["pipeline"] = {
+        "order": [stage["name"] for stage in stages],
+        "enabled": enabled_set,
+        "analysis_mode": analysis_mode,
+        "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
+        "stages": stages,
+        "duration_seconds": round(time.perf_counter() - started, 3),
+    }
+    return {"report": report, "rea": rea_data}
+
+
+def run_five_tool_analysis(
+    target: Path,
+    executable_paths: dict[str, str],
+    yara_rules_path: str,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Run Decepticon, REA, CAPA, FLOSS, and YARA in a fixed sequential order."""
+    return run_selected_pipeline(
+        target,
+        list(ALL_PIPELINE_TOOLS),
+        executable_paths,
+        yara_rules_path,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
+
+
+def summarize_floss_output(output: Any, limit: int = 35) -> dict[str, Any]:
+    """Extract high-signal FLOSS strings (decoded/stack/tight + IOCs), filtering static noise."""
+    if not isinstance(output, dict):
+        return {"decoded": [], "stack": [], "tight": [], "interesting_static": [], "counts": {}}
+    strings_sec = output.get("strings") or {}
+    if not isinstance(strings_sec, dict):
+        return {"decoded": [], "stack": [], "tight": [], "interesting_static": [], "counts": {}}
+
+    def _collect(key: str, cap: int) -> list[str]:
+        items = strings_sec.get(key) or []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            val = item.get("string") if isinstance(item, dict) else str(item)
+            val = (val or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val[:160])
+            if len(out) >= cap:
+                break
+        return out
+
+    decoded = _collect("decoded_strings", limit)
+    stack = _collect("stack_strings", limit)
+    tight = _collect("tight_strings", limit)
+
+    interesting_static: list[str] = []
+    seen_static: set[str] = set()
+    for item in strings_sec.get("static_strings") or []:
+        val = item.get("string") if isinstance(item, dict) else str(item)
+        val = (val or "").strip()
+        if not val or val in seen_static:
+            continue
+        low = val.lower()
+        if (
+            "http://" in low
+            or "https://" in low
+            or "\\\\" in val
+            or any(kw in low for kw in SECURITY_KEYWORDS)
+        ):
+            seen_static.add(val)
+            interesting_static.append(val[:160])
+        if len(interesting_static) >= limit:
+            break
+
+    counts = {
+        "static": len(strings_sec.get("static_strings") or []),
+        "decoded": len(strings_sec.get("decoded_strings") or []),
+        "stack": len(strings_sec.get("stack_strings") or []),
+        "tight": len(strings_sec.get("tight_strings") or []),
+    }
+    return {
+        "decoded": decoded,
+        "stack": stack,
+        "tight": tight,
+        "interesting_static": interesting_static,
+        "counts": counts,
+    }
+
+
+def summarize_tool_for_llm(name: str, tool_result: dict[str, Any]) -> dict[str, Any]:
+    """Create a compact summary of an extension tool result for LLM prompts and reports."""
+    status = tool_result.get("status", "unknown")
+    summary: dict[str, Any] = {
+        "status": status,
+        "duration_seconds": tool_result.get("duration_seconds", 0.0),
+        "summary": tool_result.get("summary", ""),
+    }
+    if status != "ok":
+        return summary
+    output = tool_result.get("output")
+    if name == "capa" and isinstance(output, dict):
+        rules = list((output.get("rules") or {}).keys())
+        summary["matched_rules_count"] = len(rules)
+        summary["matched_rules"] = rules[:35]
+    elif name == "floss":
+        floss_sum = summarize_floss_output(output, limit=25)
+        summary["counts"] = floss_sum["counts"]
+        summary["decoded"] = floss_sum["decoded"][:15]
+        summary["stack"] = floss_sum["stack"][:15]
+        summary["tight"] = floss_sum["tight"][:15]
+        summary["interesting_static"] = floss_sum["interesting_static"][:15]
+    elif name == "yara" and isinstance(output, list):
+        summary["match_count"] = len(output)
+        summary["matches"] = output[:35]
+    return summary
+
+
+def build_llm_triage_payload(report: dict[str, Any]) -> dict[str, Any]:
+    """Build a bounded report payload so CAPA/FLOSS raw JSON never crowds out other tools."""
+    compact = dict(report)
+    tools = report.get("tools")
+    if isinstance(tools, dict):
+        compact["tools"] = {
+            name: summarize_tool_for_llm(name, res)
+            for name, res in tools.items()
+            if isinstance(res, dict)
+        }
+    return compact
+
+
+def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate Decepticon risk and CAPA/FLOSS/YARA detections for overview UI."""
+    decepticon_ran = "symbols" in report
+    risk_score = report.get("symbols", {}).get("risk_score", 0) if decepticon_ran else None
+    tools = report.get("tools") or {}
+
+    yara_matches = 0
+    yara_res = tools.get("yara") or {}
+    if yara_res.get("status") == "ok" and isinstance(yara_res.get("output"), list):
+        yara_matches = len(yara_res["output"])
+
+    capa_rules = 0
+    capa_res = tools.get("capa") or {}
+    if capa_res.get("status") == "ok" and isinstance(capa_res.get("output"), dict):
+        capa_rules = len(capa_res["output"].get("rules") or {})
+
+    floss_obf = 0
+    floss_res = tools.get("floss") or {}
+    if floss_res.get("status") == "ok":
+        counts = summarize_floss_output(floss_res.get("output"), limit=10).get("counts", {})
+        floss_obf = counts.get("decoded", 0) + counts.get("stack", 0) + counts.get("tight", 0)
+
+    severity = "low"
+    if yara_matches > 0 or (risk_score is not None and risk_score >= 15) or capa_rules >= 15:
+        severity = "high"
+    elif (risk_score is not None and risk_score >= 5) or capa_rules > 0 or floss_obf > 0:
+        severity = "medium"
+
+    return {
+        "decepticon_ran": decepticon_ran,
+        "risk_score": risk_score,
+        "yara_matches": yara_matches,
+        "capa_rules": capa_rules,
+        "floss_obfuscated": floss_obf,
+        "severity": severity,
+    }
+
+
+def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str:
+    """Format an extension tool tab with a human-readable summary above raw JSON."""
+    lines = [
+        f"=== {name.upper()} 요약 ===",
+        f"상태: {tool_result.get('status', 'unknown')} | 소요: {tool_result.get('duration_seconds', 0.0)}초",
+    ]
+    if tool_result.get("version"):
+        lines.append(f"버전: {tool_result['version']}")
+    if tool_result.get("executable"):
+        lines.append(f"실행 파일: {tool_result['executable']}")
+    if tool_result.get("summary"):
+        lines.append(f"요약: {tool_result['summary']}")
+
+    if tool_result.get("status") == "ok":
+        output = tool_result.get("output")
+        if name == "capa" and isinstance(output, dict):
+            rules = list((output.get("rules") or {}).keys())
+            lines.append(f"\n[탐지된 기능 ({len(rules)}건)]")
+            for r in rules[:40]:
+                lines.append(f"  - {r}")
+            if len(rules) > 40:
+                lines.append(f"  ... 외 {len(rules) - 40}건")
+        elif name == "floss":
+            fs = summarize_floss_output(output, limit=25)
+            cnt = fs["counts"]
+            lines.append(
+                f"\n[문자열 통계] static={cnt.get('static', 0)} / "
+                f"decoded={cnt.get('decoded', 0)} / stack={cnt.get('stack', 0)} / tight={cnt.get('tight', 0)}"
+            )
+            for label, key in (
+                ("디코딩 문자열 (decoded)", "decoded"),
+                ("스택 문자열 (stack)", "stack"),
+                ("타이트 문자열 (tight)", "tight"),
+                ("주요 정적 문자열 (URL/키워드)", "interesting_static"),
+            ):
+                vals = fs[key]
+                if vals:
+                    lines.append(f"\n[{label}]")
+                    for v in vals:
+                        lines.append(f"  {v}")
+        elif name == "yara" and isinstance(output, list):
+            lines.append(f"\n[매칭 룰 ({len(output)}건)]")
+            for m in output[:50]:
+                lines.append(f"  - {m}")
+
+    lines.append("\n=== 원본 JSON ===")
+    lines.append(json.dumps(tool_result, ensure_ascii=False, indent=2))
+    return "\n".join(lines)
+
+
+def inspect_tool_readiness(
+    executable_paths: dict[str, str],
+    yara_rules_path: str,
+) -> dict[str, dict[str, str]]:
+    """Return quick readiness status for all five analysis tools without running them."""
+    status: dict[str, dict[str, str]] = {}
+    status["decepticon"] = (
+        {"status": "ready", "detail": str(REVERSING_DIR)}
+        if (REVERSING_DIR / "binary.py").is_file()
+        else {"status": "not_configured", "detail": "Reversing module missing"}
+    )
+    node_exe = shutil.which("node")
+    if REA_ENTRY.is_file() and node_exe:
+        status["rea"] = {"status": "ready", "detail": str(REA_ENTRY)}
+    elif not REA_ENTRY.is_file():
+        status["rea"] = {"status": "not_configured", "detail": "rea.mjs missing"}
+    else:
+        status["rea"] = {"status": "not_configured", "detail": "Node.js missing"}
+
+    for name in ("capa", "floss"):
+        exe = _resolve_tool_executable(name, executable_paths.get(name, ""))
+        status[name] = (
+            {"status": "ready", "detail": str(exe)}
+            if exe is not None
+            else {"status": "not_configured", "detail": f"{name}.exe missing"}
+        )
+
+    yara_exe = _resolve_tool_executable("yara", executable_paths.get("yara", ""))
+    rules_dir = Path(yara_rules_path).expanduser() if yara_rules_path.strip() else None
+    if yara_exe is None:
+        status["yara"] = {"status": "not_configured", "detail": "yara.exe missing"}
+    elif rules_dir is None or not rules_dir.is_dir():
+        status["yara"] = {"status": "not_configured", "detail": "YARA rules folder missing"}
+    elif not any(p.is_file() and p.suffix.lower() in {".yar", ".yara"} for p in rules_dir.rglob("*")):
+        status["yara"] = {"status": "not_configured", "detail": "No .yar/.yara rules"}
+    else:
+        status["yara"] = {"status": "ready", "detail": str(yara_exe)}
+    return status
+
+
+def extract_unified_iocs(report: dict[str, Any]) -> dict[str, Any]:
+    """Collect hashes, network indicators, YARA hits, CAPA rules, and FLOSS decoded strings."""
+    interesting = report.get("interesting_strings") or {}
+    rea = report.get("rea") or {}
+    tools = report.get("tools") or {}
+
+    floss_obf: list[str] = []
+    floss_res = tools.get("floss") or {}
+    if floss_res.get("status") == "ok":
+        fs = summarize_floss_output(floss_res.get("output"), limit=30)
+        for key in ("decoded", "stack", "tight", "interesting_static"):
+            for val in fs[key]:
+                if val not in floss_obf:
+                    floss_obf.append(val)
+
+    yara_hits: list[str] = []
+    yara_res = tools.get("yara") or {}
+    if yara_res.get("status") == "ok" and isinstance(yara_res.get("output"), list):
+        yara_hits = list(yara_res["output"])[:50]
+
+    capa_rules: list[str] = []
+    capa_res = tools.get("capa") or {}
+    if capa_res.get("status") == "ok" and isinstance(capa_res.get("output"), dict):
+        capa_rules = list((capa_res["output"].get("rules") or {}).keys())[:50]
+
+    return {
+        "file": report.get("file", ""),
+        "sha256": report.get("sha256", ""),
+        "imphash": rea.get("imphash", ""),
+        "urls": list(interesting.get("url") or [])[:30],
+        "ips": list(interesting.get("ip") or [])[:30],
+        "emails": list(interesting.get("email") or [])[:20],
+        "yara_matches": yara_hits,
+        "capa_rules": capa_rules,
+        "floss_strings": floss_obf[:40],
+    }
+
+
+def format_unified_iocs_text(report: dict[str, Any]) -> str:
+    iocs = extract_unified_iocs(report)
+    lines = [
+        f"File: {iocs['file']}",
+        f"SHA-256: {iocs['sha256']}",
+    ]
+    if iocs["imphash"]:
+        lines.append(f"Imphash: {iocs['imphash']}")
+    for label, key in (
+        ("URLs", "urls"),
+        ("IPs", "ips"),
+        ("Emails", "emails"),
+        ("YARA Matches", "yara_matches"),
+        ("CAPA Capabilities", "capa_rules"),
+        ("FLOSS Obfuscated/IOC Strings", "floss_strings"),
+    ):
+        vals = iocs[key]
+        if vals:
+            lines.append(f"\n[{label} ({len(vals)})]")
+            lines.extend(f"  {v}" for v in vals)
+    return "\n".join(lines)
+
+
+def build_actionable_guidance(
+    report: dict[str, Any],
+    rea_data: dict[str, Any] | None = None,
+) -> str:
+    """Build dual-audience (technical + plain-Korean 3-step) next-step guidance."""
+    disclaimer = (
+        "※ 책임 안내: 본 분석 결과와 권장 안내는 정적 지표 기반의 참고용 보조 정보이며, "
+        "악성·정상 여부에 대한 보증이 아닙니다. 파일의 실행·삭제·차단·배포에 대한 최종 판단과 책임은 사용자에게 있습니다."
+    )
+    if "items" in report:
+        flagged = report.get("app_flagged_count", report.get("flagged_count", 0))
+        root_dir = str(report.get("root") or "-")
+        items = report.get("app_items") or report.get("items", [])
+        secret_files = [it.get("rel_path") for it in items if it.get("secret_count", 0) > 0]
+        reasons: list[str] = []
+        actions: list[str] = []
+        if secret_files:
+            reasons.append(
+                f"• [Secret/Key Exposure] {len(secret_files)}개 파일에서 키·비밀번호·토큰 패턴이 탐지되었습니다.\n"
+                f"  → 쉬운 설명: 소스나 설정 파일에 비밀번호나 API 키가 그대로 적혀 있어 외부에 유출될 수 있습니다."
+            )
+            actions.append("1) 외부 배포 전에 해당 키/비밀번호를 파일에서 지우고 환경변수나 별도 설정으로 분리하세요.")
+        if flagged:
+            reasons.append(
+                f"• [Flagged Files: {flagged}건] 위험 API 또는 높은 엔트로피/보안 키워드가 포함된 파일이 있습니다.\n"
+                f"  → 쉬운 설명: 정상 코드일 수도 있지만 백신 오탐이나 민감 정보 노출 가능성이 있는 파일들입니다."
+            )
+            actions.append("2) '폴더 일괄 점검' 탭에서 '주의'로 표시된 파일만 골라 실제 필요한 파일인지 확인하세요.")
+        else:
+            reasons.append(
+                "• [Clean Audit] 시크릿 노출이나 주요 위험 플래그가 발견되지 않았습니다.\n"
+                "  → 쉬운 설명: 현재 점검 기준으로는 배포에 문제가 될 만한 흔적이 보이지 않습니다."
+            )
+            actions.append("1) 필요 시 '저장' 버튼으로 점검 결과를 보관하고 배포를 진행하세요.")
+        return "\n".join([
+            "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
+            "1. 왜 탐지되었나요? (원인)",
+            *reasons,
+            "",
+            f"2. 어디에 있나요? (위치)\n• 점검 대상 폴더: {root_dir}"
+            + (f"\n• 시크릿 의심 파일 예시: {', '.join(str(x) for x in secret_files[:5])}" if secret_files else ""),
+            "",
+            "3. 어떻게 대응하나요? (실행 방법)",
+            *actions,
+            "",
+            disclaimer,
+        ])
+
+    if report.get("kind") == "local_pc_audit":
+        diff = report.get("baseline_diff") or {}
+        exposed = report.get("exposed_ports_count", 0)
+        new_ports = diff.get("new_exposed_ports", [])
+        new_reg = diff.get("new_startup_registry", [])
+        new_files = diff.get("new_startup_files", [])
+        reasons = []
+        actions = []
+        if new_ports or new_reg or new_files:
+            reasons.append(
+                f"• [Baseline Diff] 기준선 대비 신규 외부 포트 {len(new_ports)}개, 시작 레지스트리 {len(new_reg)}개, Startup 파일 {len(new_files)}개가 추가되었습니다.\n"
+                "  → 쉬운 설명: 이전에 저장해 둔 정상 PC 상태와 달리, 새로 켜지는 프로그램이나 외부 접속 통로가 생겼습니다."
+            )
+            actions.append("1) '내 PC 점검' 탭에서 신규 항목의 PID와 실행 파일 경로를 확인하세요.")
+            actions.append("2) 본인이 설치한 프로그램이 아니라면 작업 관리자/방화벽에서 중지·차단하고 파일을 별도 분석하세요.")
+        elif exposed > 0:
+            reasons.append(
+                f"• [Listening Ports: 0.0.0.0/:: ({exposed}개)] 외부 네트워크에서 접근 가능한 열린 포트가 있습니다.\n"
+                "  → 쉬운 설명: 내 PC가 외부 요청을 받을 수 있도록 포트를 열어두고 있습니다(정상 서비스일 수도 있습니다)."
+            )
+            actions.append("1) '내 PC 점검' 탭에서 각 포트의 프로세스 이름을 확인하고, 필요 없는 프로그램은 종료하세요.")
+            actions.append("2) 현재 상태가 정상이라면 'PC 기준선 저장'을 눌러 다음부터 새로 바뀐 것만 확인하세요.")
+        else:
+            reasons.append(
+                "• [Clean PC Baseline] 특이한 외부 바인딩 포트나 신규 시작 항목이 보이지 않습니다.\n"
+                "  → 쉬운 설명: 현재 점검 범위 안에서는 의심스러운 변화가 없습니다."
+            )
+            actions.append("1) 주기적으로 'PC 점검'을 돌려 변경 여부를 확인하세요.")
+        return "\n".join([
+            "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
+            "1. 왜 탐지되었나요? (원인)",
+            *reasons,
+            "",
+            "2. 어디에 있나요? (위치)\n• 내 PC (리스닝 포트 · 레지스트리 Run · Startup 폴더 · Downloads · 예약 작업)",
+            "",
+            "3. 어떻게 대응하나요? (실행 방법)",
+            *actions,
+            "",
+            disclaimer,
+        ])
+
+    # Single file analysis
+    target_path = str(report.get("file") or "-")
+    sha256 = str(report.get("sha256") or "-")
+    overall = compute_overall_triage_summary(report)
+    packer = report.get("packer") or {}
+    likely_packed = bool(packer.get("likely_packed"))
+    entropy = packer.get("entropy", "-")
+    rea_summary = report.get("rea") or {}
+    signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
+    stages = (report.get("pipeline") or {}).get("stages") or []
+    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled"}]
+
+    reasons = []
+    actions = []
+    if overall["yara_matches"] > 0:
+        reasons.append(
+            f"• [YARA Match: {overall['yara_matches']}건] 지정된 YARA 시그니처 룰과 일치했습니다.\n"
+            "  → 쉬운 설명: 이미 알려진 악성·의심 파일의 특징(패턴)과 똑같은 부분이 발견되었습니다."
+        )
+    if likely_packed:
+        reasons.append(
+            f"• [Likely Packed / Entropy: {entropy}] 파일이 압축되거나 암호화(패킹)되었을 가능성이 높습니다.\n"
+            "  → 쉬운 설명: 파일 내부가 숨겨져 있어 정적 분석만으로는 실제 동작을 100% 보기 어렵습니다."
+        )
+    if overall["capa_rules"] > 0 or (overall["risk_score"] is not None and overall["risk_score"] >= 5):
+        reasons.append(
+            f"• [Capability / Risk API] Decepticon 위험점수 {overall['risk_score'] if overall['risk_score'] is not None else '-'}, "
+            f"CAPA 탐지 {overall['capa_rules']}건, FLOSS 난독화 문자열 {overall['floss_obfuscated']}건.\n"
+            "  → 쉬운 설명: 인터넷 통신, 파일 수정, 다른 프로그램 실행 등 민감한 기능이 들어 있습니다."
+        )
+    if signed is False:
+        reasons.append(
+            "• [Unsigned Binary] 유효한 디지털 서명(Authenticode)이 확인되지 않았습니다.\n"
+            "  → 쉬운 설명: 누가 만든 파일인지 공식 서명이 없어 출처 확인이 필요합니다."
+        )
+    if not reasons:
+        reasons.append(
+            "• [Low Static Signal] 현재 실행된 도구 기준에서 뚜렷한 악성 패턴이나 고위험 API 조합이 탐지되지 않았습니다.\n"
+            "  → 쉬운 설명: 겉으로 드러난 위험 흔적은 적지만, 출처가 확실한 파일인지 한 번 더 확인하세요."
+        )
+
+    if overall["severity"] == "high":
+        actions.append("1) [실행 금지] 이 파일을 더블클릭해 실행하지 마세요.")
+        actions.append("2) [위치 확인 및 격리] '작업 ▾ → 파일 위치 열기'로 위치를 확인한 뒤, 출처가 불분명하면 삭제하거나 격리 폴더로 옮기세요.")
+        actions.append("3) [추가 확인] '작업 ▾ → SHA-256 복사'로 평판을 조회하거나, 전문가 심층 분석이 필요하면 '워크스페이스 복사'를 이용하세요.")
+    elif overall["severity"] == "medium":
+        actions.append("1) [실행 보류] 공식 배포처에서 받은 파일이 맞는지 먼저 확인하세요.")
+        actions.append("2) [정밀 확인] 백신(Windows Defender 등) 정밀 검사를 돌리거나, '저장'으로 보고서를 보관하세요.")
+    else:
+        actions.append("1) 현재 지표는 양호하지만, 인터넷에서 방금 받은 파일이라면 출처를 확인한 뒤 실행하세요.")
+
+    if incomplete:
+        actions.append(f"※ 참고: {', '.join(incomplete)} 도구가 완료되지 않았습니다. 전체 검사가 필요하면 [제어판]에서 경로·룰을 확인한 뒤 다시 실행하세요.")
+
+    mode_note = "임시 복사본 안전 분석" if report.get("analysis_mode") == "safe_copy" else "읽기 전용 분석"
+    return "\n".join([
+        "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
+        "1. 왜 탐지되었나요? (원인)",
+        *reasons,
+        "",
+        f"2. 어디에 있나요? (위치 · {mode_note})",
+        f"• 파일 위치: {target_path}",
+        f"• SHA-256: {sha256}",
+        "",
+        "3. 어떻게 대응하나요? (실행 방법)",
+        *actions,
+        "",
+        disclaimer,
+    ])
+
+
+def load_trusted_hashes(path: Path | None = None) -> dict[str, dict[str, str]]:
+    target = path or TRUSTED_HASHES_PATH
+    try:
+        if target.is_file():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_trusted_hashes(entries: dict[str, dict[str, str]], path: Path | None = None) -> None:
+    target = path or TRUSTED_HASHES_PATH
+    write_atomic_bytes(target, json.dumps(entries, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def is_trusted_hash(sha256: str, path: Path | None = None) -> bool:
+    key = sha256.strip().lower()
+    return bool(key) and key in load_trusted_hashes(path)
+
+
+def toggle_trusted_hash(sha256: str, label: str = "", path: Path | None = None) -> bool:
+    key = sha256.strip().lower()
+    if not key:
+        raise ValueError("SHA-256 hash is required.")
+    entries = load_trusted_hashes(path)
+    if key in entries:
+        del entries[key]
+        save_trusted_hashes(entries, path)
+        return False
+    entries[key] = {
+        "label": label,
+        "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_trusted_hashes(entries, path)
+    return True
+
+
+def load_recent_history(path: Path | None = None) -> list[dict[str, Any]]:
+    target = path or RECENT_HISTORY_PATH
+    try:
+        if target.is_file():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data[:10]
+    except Exception:
+        pass
+    return []
+
+
+def record_recent_history(
+    report: dict[str, Any],
+    ai_summary: str = "",
+    path: Path | None = None,
+) -> list[dict[str, Any]]:
+    target = path or RECENT_HISTORY_PATH
+    overall = compute_overall_triage_summary(report) if "items" not in report and report.get("kind") != "local_pc_audit" else {}
+    entry = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "file": report.get("file") or report.get("root") or report.get("kind") or "",
+        "sha256": report.get("sha256", ""),
+        "severity": overall.get("severity", ""),
+        "report": report,
+        "ai_summary": ai_summary,
+    }
+    history = load_recent_history(target)
+    history = [item for item in history if not (item.get("file") == entry["file"] and item.get("sha256") == entry["sha256"])]
+    history.insert(0, entry)
+    history = history[:10]
+    write_atomic_bytes(target, json.dumps(history, ensure_ascii=False, indent=2).encode("utf-8"))
+    return history
+
 
 TEXT_EXTENSIONS = {
     ".ps1",
@@ -189,29 +1375,37 @@ def analyze_file(target: Path, min_str_len: int = 5) -> dict[str, Any]:
     return result
 
 
-def _run_rea_cmd(subcmd: str, target: Path, timeout: int = 20) -> dict[str, Any] | None:
+def _run_rea_cmd(
+    subcmd: str,
+    target: Path,
+    timeout: int = 20,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any] | None:
     node_exe = shutil.which("node")
     if not node_exe or not REA_ENTRY.is_file():
         return None
+    returncode, stdout, stderr, err_kind = _run_subprocess_cancellable(
+        [node_exe, str(REA_ENTRY), subcmd, str(target), "--json"],
+        timeout=timeout,
+        cancel_event=cancel_event,
+    )
+    if err_kind == "cancelled":
+        return {"cancelled": True, "error": "Cancelled by user."}
+    if err_kind in {"timeout", "error"} or returncode is None:
+        return {"error": stderr.strip() or err_kind}
+    if returncode != 0 or not stdout.strip():
+        return {"error": stderr.strip() or f"exit={returncode}"}
     try:
-        proc = subprocess.run(
-            [node_exe, str(REA_ENTRY), subcmd, str(target), "--json"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return {"error": proc.stderr.strip() or f"exit={proc.returncode}"}
-        data = json.loads(proc.stdout)
+        data = json.loads(stdout)
         return data.get("normalized_result", data)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+    except json.JSONDecodeError as exc:
         return {"error": str(exc)}
 
 
-def run_rea_inspection(target: Path) -> dict[str, Any]:
+def run_rea_inspection(
+    target: Path,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Run REA v6.8.0 offline static inspectors without executing the target."""
     if not REA_ENTRY.is_file():
         return {"available": False, "reason": f"REA not found at {REA_ENTRY}"}
@@ -226,17 +1420,31 @@ def run_rea_inspection(target: Path) -> dict[str, Any]:
             "inspect-pe-imports",
             "inspect-pe-load-config",
         ):
-            res = _run_rea_cmd(cmd, target)
+            if cancel_event is not None and cancel_event.is_set():
+                out["cancelled"] = True
+                out["reason"] = "Cancelled by user."
+                break
+            res = _run_rea_cmd(cmd, target, cancel_event=cancel_event)
             if res is not None:
                 out["checks"][cmd] = res
+                if res.get("cancelled"):
+                    out["cancelled"] = True
+                    out["reason"] = "Cancelled by user."
+                    break
     elif ext in {".js", ".mjs", ".cjs", ".asar"}:
-        res = _run_rea_cmd("analyze-javascript-application", target)
+        res = _run_rea_cmd("analyze-javascript-application", target, cancel_event=cancel_event)
         if res is not None:
             out["checks"]["analyze-javascript-application"] = res
+            if res.get("cancelled"):
+                out["cancelled"] = True
+                out["reason"] = "Cancelled by user."
     else:
-        res = _run_rea_cmd("inspect-byte-entropy", target)
+        res = _run_rea_cmd("inspect-byte-entropy", target, cancel_event=cancel_event)
         if res is not None:
             out["checks"]["inspect-byte-entropy"] = res
+            if res.get("cancelled"):
+                out["cancelled"] = True
+                out["reason"] = "Cancelled by user."
 
     return out
 
@@ -511,7 +1719,7 @@ def fetch_llm_models(base_url: str, timeout: int = 3) -> tuple[bool, list[str]]:
 
 def render_markdown_report(report: dict[str, Any], ai_summary: str = "") -> str:
     """Render single-file, folder-audit, or PC-audit report as Markdown."""
-    lines: list[str] = ["# Decepticon Triage Report\n"]
+    lines: list[str] = ["# Static_Triage-GUI Report\n"]
     if "items" in report:
         lines.append(f"- **Root**: `{report.get('root')}`")
         lines.append(
@@ -535,50 +1743,317 @@ def render_markdown_report(report: dict[str, Any], ai_summary: str = "") -> str:
         lines.append(f"- **File**: `{report.get('file')}`")
         lines.append(f"- **SHA-256**: `{report.get('sha256')}`")
         lines.append(f"- **Risk Score**: {report.get('symbols', {}).get('risk_score', 0)}")
+    guidance = build_actionable_guidance(report)
+    lines.append("\n## Recommended Next Steps\n")
+    lines.append(guidance)
     if ai_summary:
         lines.append("\n## AI Summary\n")
         lines.append(ai_summary)
+    if report.get("tools"):
+        lines.append("\n## Extension Tools\n")
+        for name, tool_result in report["tools"].items():
+            lines.append(f"### {name.upper()}")
+            lines.append(f"- **Status**: {tool_result.get('status', 'unknown')}")
+            if tool_result.get("version"):
+                lines.append(f"- **Version**: {tool_result['version']}")
+            if tool_result.get("summary"):
+                lines.append(f"- **Summary**: {tool_result['summary']}")
+            fence = "```"
+            serialized = json.dumps(tool_result, ensure_ascii=False, indent=2)
+            while fence in serialized:
+                fence += "`"
+            lines.extend((f"{fence}json", serialized, fence, ""))
+    pipeline = report.get("pipeline")
+    if pipeline:
+        lines.append("\n## Five-Tool Run Progress\n")
+        lines.append(f"- **Total duration**: {pipeline.get('duration_seconds', 0)} seconds")
+        lines.append("| Order | Tool | Status | Duration (seconds) |")
+        lines.append("|---:|---|---|---:|")
+        for index, stage in enumerate(pipeline.get("stages", []), start=1):
+            lines.append(
+                f"| {index} | {stage.get('name', '')} | {stage.get('status', '')} "
+                f"| {stage.get('duration_seconds', 0)} |"
+            )
     return "\n".join(lines) + "\n"
 
 
-def render_html_report(report: dict[str, Any], ai_summary: str = "") -> str:
-    """Render a self-contained offline HTML triage report."""
+def write_atomic_bytes(target: Path, payload: bytes) -> None:
+    """Write bytes to a temporary file, fsync, verify exact bytes, and atomically replace target."""
+    resolved = target.resolve()
+    if resolved.parent == resolved:
+        raise ValueError("Invalid save path.")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="triage-save-", dir=resolved.parent)
+    temporary = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if temporary.read_bytes() != payload:
+            raise OSError("Saved file verification failed.")
+        os.replace(temporary, resolved)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _html_shell(
+    title: str,
+    meta: str,
+    body_html: str,
+    nav_html: str = "",
+) -> str:
     esc = html.escape
-    body_rows: list[str] = []
+    escaped_title = esc(title)
+    nav_block = f"<nav class='part-nav no-print'>{nav_html}</nav>" if nav_html else ""
+    toolbar = (
+        "<div class='toolbar no-print'>"
+        "<span>보기/인쇄 방향:</span>"
+        "<button type='button' onclick=\"setLayout('portrait')\">세로 A4</button>"
+        "<button type='button' onclick=\"setLayout('landscape')\">가로 A4</button>"
+        "<button type='button' onclick=\"setLayout('full')\">전체 폭</button>"
+        "<button type='button' onclick='window.print()'>인쇄 / PDF</button>"
+        "</div>"
+    )
+    style = (
+        "<style id='page-rule'>@page{size:A4 portrait;margin:14mm}</style>"
+        "<style>"
+        "*{box-sizing:border-box}"
+        "body{margin:0;padding:18px;background:#eceff3;color:#1f2328;"
+        "font-family:'Malgun Gothic','맑은 고딕',system-ui,sans-serif;font-size:13.5px;line-height:1.55}"
+        ".sheet{margin:0 auto;max-width:210mm;background:#fff;padding:16mm;box-shadow:0 2px 14px #0002;border-radius:6px}"
+        "body.layout-landscape .sheet{max-width:297mm}"
+        "body.layout-full .sheet{max-width:100%}"
+        "h1{margin:0 0 8px;font-size:20px;color:#0f172a;overflow-wrap:anywhere}"
+        "h2{margin:20px 0 8px;font-size:15px;color:#1d4ed8;border-bottom:1px solid #e2e8f0;padding-bottom:4px}"
+        "h3{margin:14px 0 6px;font-size:13.5px;color:#334155}"
+        ".meta{color:#475569;font-size:12.5px;margin:0 0 12px;overflow-wrap:anywhere}"
+        ".toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 auto 12px;max-width:297mm;"
+        "background:#fff;padding:8px 12px;border-radius:6px;box-shadow:0 1px 6px #0001;font-size:12.5px}"
+        ".toolbar button{border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;border-radius:6px;"
+        "padding:4px 10px;cursor:pointer;font-size:12px}"
+        ".toolbar button:hover{background:#e2e8f0}"
+        ".part-nav{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;font-size:12.5px}"
+        ".part-nav a{display:inline-block;padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;"
+        "text-decoration:none;color:#1d4ed8;background:#f8fafc}"
+        ".part-nav a:hover{background:#e0f2fe}"
+        "table{width:100%;border-collapse:collapse;margin-top:8px;table-layout:fixed}"
+        "th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;font-size:12px;vertical-align:top;overflow-wrap:anywhere}"
+        "th{background:#f1f5f9;color:#0f172a}"
+        "tr.warn{background:#fef2f2}"
+        "tr.ok{background:#f8fafc}"
+        ".badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;background:#e2e8f0;color:#0f172a}"
+        ".badge-ok{background:#dcfce7;color:#166534}.badge-warn{background:#fef3c7;color:#92400e}"
+        ".badge-err{background:#fee2e2;color:#991b1b}.badge-skip{background:#e2e8f0;color:#475569}"
+        "pre{background:#f8fafc;border:1px solid #e2e8f0;padding:10px;border-radius:6px;"
+        "white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font-family:Consolas,monospace;font-size:12px}"
+        "code{font-family:Consolas,monospace;overflow-wrap:anywhere}"
+        "@media print{body{background:#fff;padding:0}.sheet{max-width:none!important;padding:0;box-shadow:none;border-radius:0}.no-print{display:none!important}}"
+        "</style>"
+    )
+    script = (
+        "<script>"
+        "function setLayout(mode){"
+        "document.body.className=mode==='landscape'?'layout-landscape':(mode==='full'?'layout-full':'');"
+        "var r=document.getElementById('page-rule');"
+        "if(r){r.textContent=mode==='landscape'?'@page{size:A4 landscape;margin:12mm}':'@page{size:A4 portrait;margin:14mm}';}"
+        "}"
+        "</script>"
+    )
+    return (
+        "<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{escaped_title}</title>{style}</head>"
+        f"<body>{toolbar}<main class='sheet'>"
+        f"<h1>{escaped_title}</h1><p class='meta'>{esc(meta)}</p>"
+        f"{nav_block}{body_html}{nav_block}</main>{script}</body></html>"
+    )
+
+
+def _render_pipeline_html_table(report: dict[str, Any]) -> str:
+    esc = html.escape
+    pipeline = report.get("pipeline")
+    if not isinstance(pipeline, dict):
+        return ""
+    rows: list[str] = []
+    for index, stage in enumerate(pipeline.get("stages", []), start=1):
+        st = str(stage.get("status", "unknown"))
+        badge_cls = (
+            "badge-ok" if st == "ok"
+            else ("badge-skip" if st == "skipped"
+                  else ("badge-warn" if st in {"not_configured", "cancelled"} else "badge-err"))
+        )
+        rows.append(
+            f"<tr><td>{index}</td><td><b>{esc(str(stage.get('name', '')).upper())}</b></td>"
+            f"<td><span class='badge {badge_cls}'>{esc(st)}</span></td>"
+            f"<td>{stage.get('duration_seconds', 0.0)}s</td>"
+            f"<td>{esc(str(stage.get('summary', '')))}</td></tr>"
+        )
+    return (
+        f"<h2>5개 도구 실행 경과 (총 {pipeline.get('duration_seconds', 0.0)}초)</h2>"
+        "<table><thead><tr><th style='width:46px'>순서</th><th style='width:110px'>도구</th>"
+        "<th style='width:110px'>상태</th><th style='width:76px'>소요</th><th>요약</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _render_folder_table_html(items: list[dict[str, Any]]) -> str:
+    esc = html.escape
+    rows: list[str] = []
+    for it in items:
+        flags = esc(", ".join(it.get("flags", [])))
+        cls = "ok" if it.get("flags") == ["양호"] else "warn"
+        rows.append(
+            f"<tr class='{cls}'><td><code>{esc(str(it.get('rel_path')))}</code></td>"
+            f"<td>{it.get('risk_score', 0)}</td><td>{it.get('secret_count', 0)}</td>"
+            f"<td>{it.get('entropy', 0.0):.3f}</td><td>{flags}</td></tr>"
+        )
+    return (
+        "<table><thead><tr><th>Path</th><th style='width:56px'>Risk</th>"
+        "<th style='width:58px'>Secret</th><th style='width:70px'>Entropy</th>"
+        "<th style='width:220px'>Flags</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def render_html_report(report: dict[str, Any], ai_summary: str = "") -> str:
+    """Render a self-contained offline HTML triage report (portrait/landscape/full-width)."""
+    esc = html.escape
+    guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report))}</pre>"
+    ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
     if "items" in report:
-        title = f"Folder Audit — {esc(str(report.get('root', '')))}"
+        title = f"Folder Audit — {report.get('root', '')}"
         meta = (
             f"Scanned: {report.get('scanned_count', 0)} | "
             f"Flagged: {report.get('flagged_count', 0)} | "
             f"App: {report.get('app_scanned_count', 0)}"
         )
-        for it in report.get("app_items") or report.get("items", []):
-            flags = esc(", ".join(it.get("flags", [])))
-            cls = "ok" if it.get("flags") == ["양호"] else "warn"
-            body_rows.append(
-                f"<tr class='{cls}'><td><code>{esc(str(it.get('rel_path')))}</code></td>"
-                f"<td>{it.get('risk_score', 0)}</td><td>{it.get('secret_count', 0)}</td>"
-                f"<td>{it.get('entropy', 0.0):.3f}</td><td>{flags}</td></tr>"
-            )
-        table_html = (
-            "<table><thead><tr><th>Path</th><th>Risk</th><th>Secret</th><th>Entropy</th><th>Flags</th></tr></thead>"
-            f"<tbody>{''.join(body_rows)}</tbody></table>"
-        )
+        items = report.get("app_items") or report.get("items", [])
+        body = f"{guidance_block}{ai_block}<h2>점검 항목 ({len(items)}건)</h2>{_render_folder_table_html(items)}"
     else:
-        title = f"Triage Report — {esc(str(report.get('file') or report.get('kind') or 'Report'))}"
-        meta = f"SHA-256: {esc(str(report.get('sha256', '-')))} | Risk: {report.get('symbols', {}).get('risk_score', 0)}"
-        table_html = f"<pre>{esc(json.dumps(report, ensure_ascii=False, indent=2))}</pre>"
+        title = f"Triage Report — {report.get('file') or report.get('kind') or 'Report'}"
+        overall = compute_overall_triage_summary(report)
+        risk_txt = "건너뜀 (-)" if overall["risk_score"] is None else str(overall["risk_score"])
+        meta = (
+            f"SHA-256: {report.get('sha256', '-')} | "
+            f"Decepticon Risk: {risk_txt} | YARA: {overall['yara_matches']} | "
+            f"CAPA: {overall['capa_rules']} | FLOSS Obfuscated: {overall['floss_obfuscated']}"
+        )
+        pipeline_html = _render_pipeline_html_table(report)
+        tools_blocks: list[str] = []
+        for name, res in (report.get("tools") or {}).items():
+            if isinstance(res, dict):
+                tools_blocks.append(
+                    f"<h3>{esc(name.upper())}</h3>"
+                    f"<pre>{esc(format_extension_tool_display(name, res))}</pre>"
+                )
+        tools_html = f"<h2>도구별 상세 결과</h2>{''.join(tools_blocks)}" if tools_blocks else ""
+        raw_html = f"<h2>상세 JSON</h2><pre>{esc(json.dumps(report, ensure_ascii=False, indent=2))}</pre>"
+        body = f"{guidance_block}{pipeline_html}{ai_block}{tools_html}{raw_html}"
 
-    ai_block = f"<h2>AI Summary</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
-    return (
-        "<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
-        f"<title>{title}</title>"
-        "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:24px;line-height:1.5}"
-        "h1,h2{color:#93c5fd}table{width:100%;border-collapse:collapse;margin-top:12px}"
-        "th,td{border:1px solid #334155;padding:6px 10px;text-align:left;font-size:13px}"
-        "th{background:#1e293b}tr.warn{background:#1e1b2e}pre{background:#1e293b;padding:12px;border-radius:8px;overflow:auto}</style>"
-        f"</head><body><h1>{title}</h1><p>{meta}</p>{ai_block}<h2>Details</h2>{table_html}</body></html>"
+    markup = _html_shell(title, meta, body)
+    payload = markup.encode("utf-8")
+    if payload.decode("utf-8") != markup:
+        raise ValueError("HTML UTF-8 검증에 실패했습니다.")
+    return markup
+
+
+def export_html_bundle(
+    target: Path,
+    report: dict[str, Any],
+    ai_summary: str = "",
+    *,
+    max_bytes: int = HTML_SPLIT_MAX_BYTES,
+    max_folder_items: int = HTML_SPLIT_MAX_ITEMS,
+) -> list[Path]:
+    """Export HTML report, automatically splitting large reports into linked part files."""
+    esc = html.escape
+    single_html = render_html_report(report, ai_summary)
+    single_bytes = single_html.encode("utf-8")
+    if single_bytes.decode("utf-8") != single_html:
+        raise ValueError("HTML UTF-8 검증에 실패했습니다.")
+
+    folder_items = (report.get("app_items") or report.get("items", [])) if "items" in report else []
+    needs_split = len(single_bytes) > max_bytes or len(folder_items) > max_folder_items
+    if not needs_split:
+        write_atomic_bytes(target, single_bytes)
+        return [target]
+
+    parts: list[tuple[str, str]] = []
+    if "items" in report:
+        title = f"Folder Audit — {report.get('root', '')}"
+        meta = (
+            f"Scanned: {report.get('scanned_count', 0)} | "
+            f"Flagged: {report.get('flagged_count', 0)} | "
+            f"App: {report.get('app_scanned_count', 0)} (분할 저장)"
+        )
+        chunk_size = max(1, max_folder_items)
+        for idx in range(0, max(1, len(folder_items)), chunk_size):
+            chunk = folder_items[idx : idx + chunk_size]
+            part_num = (idx // chunk_size) + 1
+            parts.append((
+                f"파트 {part_num} ({idx + 1}~{idx + len(chunk)}번 항목)",
+                f"<h2>점검 항목 ({idx + 1}~{idx + len(chunk)})</h2>{_render_folder_table_html(chunk)}",
+            ))
+        index_summary = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
+    else:
+        title = f"Triage Report — {report.get('file') or report.get('kind') or 'Report'}"
+        overall = compute_overall_triage_summary(report)
+        risk_txt = "건너뜀 (-)" if overall["risk_score"] is None else str(overall["risk_score"])
+        meta = (
+            f"SHA-256: {report.get('sha256', '-')} | Risk: {risk_txt} | "
+            f"YARA: {overall['yara_matches']} | CAPA: {overall['capa_rules']} (분할 저장)"
+        )
+        base_info = {
+            k: v for k, v in report.items() if k != "tools"
+        }
+        parts.append((
+            "기본 정적 지표 / REA / 메타 JSON",
+            f"<h2>기본 정적 및 REA 상세</h2><pre>{esc(json.dumps(base_info, ensure_ascii=False, indent=2))}</pre>",
+        ))
+        for name, res in (report.get("tools") or {}).items():
+            if isinstance(res, dict):
+                parts.append((
+                    f"{name.upper()} 상세 결과",
+                    f"<h2>{esc(name.upper())} 상세 결과</h2><pre>{esc(format_extension_tool_display(name, res))}</pre>",
+                ))
+        pipeline_html = _render_pipeline_html_table(report)
+        guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report))}</pre>"
+        ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
+        index_summary = f"{guidance_block}{pipeline_html}{ai_block}"
+
+    written: list[Path] = []
+    part_paths = [
+        target.with_name(f"{target.stem}_part{idx}{target.suffix or '.html'}")
+        for idx in range(1, len(parts) + 1)
+    ]
+
+    index_links = "".join(
+        f"<a href='{esc(part_paths[idx].name)}'>{idx + 1}. {esc(label)}</a>"
+        for idx, (label, _content) in enumerate(parts)
     )
+    index_body = f"{index_summary}<h2>분할 상세 목차 ({len(parts)}개 파트)</h2><div class='part-nav'>{index_links}</div>"
+    index_html = _html_shell(title, meta, index_body)
+    index_bytes = index_html.encode("utf-8")
+    if index_bytes.decode("utf-8") != index_html:
+        raise ValueError("HTML UTF-8 검증에 실패했습니다.")
+    write_atomic_bytes(target, index_bytes)
+    written.append(target)
+
+    for idx, ((label, part_body), part_path) in enumerate(zip(parts, part_paths)):
+        nav_items = [f"<a href='{esc(target.name)}'>메인 요약으로</a>"]
+        if idx > 0:
+            nav_items.append(f"<a href='{esc(part_paths[idx - 1].name)}'>← 이전 파트</a>")
+        if idx + 1 < len(part_paths):
+            nav_items.append(f"<a href='{esc(part_paths[idx + 1].name)}'>다음 파트 →</a>")
+        part_html = _html_shell(f"{title} — {label}", meta, part_body, nav_html="".join(nav_items))
+        part_bytes = part_html.encode("utf-8")
+        if part_bytes.decode("utf-8") != part_html:
+            raise ValueError("HTML UTF-8 검증에 실패했습니다.")
+        write_atomic_bytes(part_path, part_bytes)
+        written.append(part_path)
+
+    return written
 
 
 def query_folder_audit_llm(
@@ -654,11 +2129,13 @@ def query_local_llm(
     endpoint = base_url.rstrip("/") + "/chat/completions"
     system_prompt = (
         "당신은 방어·포렌식 전용 정적 파일 트리아지 분석가입니다. "
-        "사용자가 보유한 파일의 정적 메타데이터(해시, 헤더, 엔트로피/패커, 위험 API 임포트, 추출 문자열)만 보고 "
-        "1) 파일 성격 요약, 2) 의심 지표(IOC 및 위험 API 조합), 3) 오탐 가능성 여부, 4) 권장 후속 조치(격리/추가 확인)를 "
+        "Decepticon 정적 메타데이터(해시, 헤더, 엔트로피/패커, 위험 API, 문자열)와 "
+        "REA 보안 완화/서명 정보, CAPA 탐지 행위, FLOSS 난독화 문자열, YARA 룰 매칭 요약을 종합해 "
+        "1) 파일 성격 요약, 2) 의심 지표(IOC · 행위 · 룰 매칭), 3) 오탐 가능성 여부, 4) 권장 후속 조치(격리/추가 확인)를 "
         "한국어로 간결하고 객관적으로 정리하세요."
     )
-    user_payload = json.dumps(report, ensure_ascii=False, indent=2)
+    compact_report = build_llm_triage_payload(report)
+    user_payload = json.dumps(compact_report, ensure_ascii=False, indent=2)
     if len(user_payload) > 24000:
         user_payload = user_payload[:24000] + "\n... (truncated)"
 

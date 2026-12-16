@@ -6,7 +6,7 @@ import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import Callable
+from typing import Any, Callable
 
 SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
 
@@ -104,7 +104,7 @@ FONT_TITLE = ("맑은 고딕", 11, "bold")
 FONT_MONO = ("Consolas", 9)
 
 
-def load_settings() -> dict[str, str]:
+def load_settings() -> dict[str, Any]:
     try:
         if SETTINGS_PATH.is_file():
             data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -115,14 +115,14 @@ def load_settings() -> dict[str, str]:
     return {"theme": "다크", "lang": "ko"}
 
 
-def save_settings(theme: str, lang: str) -> None:
-    try:
-        SETTINGS_PATH.write_text(
-            json.dumps({"theme": theme, "lang": lang}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+def save_settings(theme: str, lang: str, extra_settings: dict[str, Any] | None = None) -> None:
+    data: dict[str, Any] = {"theme": theme, "lang": lang}
+    if extra_settings:
+        data.update(extra_settings)
+    SETTINGS_PATH.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def apply_ttk_theme(root: tk.Tk, theme_name: str) -> dict[str, str]:
