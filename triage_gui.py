@@ -47,6 +47,7 @@ from local_triage import (
     save_pc_baseline,
     toggle_trusted_hash,
     write_atomic_bytes,
+    _sha256_file,
 )
 from theme import (
     FONT_BOLD,
@@ -950,10 +951,17 @@ class TriageApp:
             "floss": "FLOSS",
             "yara": "YARA",
         }
-        parts = [
-            f"{short_labels[n]}:{self._t('readiness_ready') if readiness[n]['status'] == 'ready' else self._t('readiness_missing')}"
-            for n in ALL_PIPELINE_TOOLS
-        ]
+        parts = []
+        for n in ALL_PIPELINE_TOOLS:
+            info = readiness[n]
+            state_txt = (
+                self._t("readiness_ready")
+                if info["status"] == "ready"
+                else self._t("readiness_missing")
+            )
+            if n == "yara" and info["status"] == "ready" and info.get("rule_count"):
+                state_txt = f"{state_txt}({info['rule_count']})"
+            parts.append(f"{short_labels[n]}:{state_txt}")
         self.tool_readiness_var.set(" | ".join(parts))
 
     def _compose_ai_tab_text(
@@ -962,7 +970,7 @@ class TriageApp:
         rea_data: dict | None,
         ai_text: str,
     ) -> str:
-        guidance = build_actionable_guidance(report, rea_data)
+        guidance = build_actionable_guidance(report, rea_data, lang=self.lang)
         body = (ai_text or "").strip()
         if body:
             return f"{guidance}\n\n=== [로컬 LLM 요약] ===\n{body}"
@@ -1451,6 +1459,14 @@ class TriageApp:
 
         if new_files and not self._busy:
             target = new_files[0]
+            try:
+                if is_trusted_hash(_sha256_file(target)):
+                    self.status_var.set(f"[폴더 감시] 신뢰 예외 파일 건너뜀: {target.name}")
+                    if self._watch_active:
+                        self.root.after(3000, self._poll_watch_dir)
+                    return
+            except OSError:
+                pass
             self.file_var.set(str(target))
             self.status_var.set(f"[폴더 감시] 새 파일 감지 -> 자동 분석: {target.name}")
             use_ai = bool(
@@ -1864,7 +1880,9 @@ class TriageApp:
         ext = out.suffix.lower()
         try:
             if ext == ".html":
-                written = export_html_bundle(out, self._last_report, self._last_ai_text)
+                written = export_html_bundle(
+                    out, self._last_report, self._last_ai_text, lang=self.lang
+                )
                 if len(written) > 1:
                     self.status_var.set(
                         f"대용량 분할 웹 저장 완료: {written[0].name} 외 {len(written) - 1}개 파트"
@@ -1876,10 +1894,14 @@ class TriageApp:
                         os.startfile(str(written[0]))  # type: ignore[attr-defined]
                 return
             elif ext == ".md":
-                md_bytes = render_markdown_report(self._last_report, self._last_ai_text).encode("utf-8")
+                md_bytes = render_markdown_report(
+                    self._last_report, self._last_ai_text, lang=self.lang
+                ).encode("utf-8")
                 write_atomic_bytes(out, md_bytes)
             elif ext == ".txt":
-                guidance = build_actionable_guidance(self._last_report, getattr(self, "_last_rea_data", None))
+                guidance = build_actionable_guidance(
+                    self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
+                )
                 if "items" in self._last_report:
                     text = (
                         f"{guidance}\n\n"

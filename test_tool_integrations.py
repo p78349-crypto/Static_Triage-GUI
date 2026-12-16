@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from local_triage import (
+    audit_directory,
     build_actionable_guidance,
     build_llm_triage_payload,
     compute_overall_triage_summary,
@@ -467,6 +468,45 @@ class ExtensionToolTests(unittest.TestCase):
             readiness = inspect_tool_readiness({}, "")
             self.assertIn("decepticon", readiness)
             self.assertIn("yara", readiness)
+
+    def test_trusted_hash_exempts_file_in_folder_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            root = base / "scan"
+            root.mkdir()
+            sample = root / "tool.py"
+            sample.write_text('password = "secret123"\nmaster_key = "abc"\nCreateRemoteThread = 1\n', encoding="utf-8")
+            trust_file = base / "trusted.json"
+
+            audit_before = audit_directory(root, trusted_hashes_path=trust_file)
+            self.assertEqual(audit_before["app_flagged_count"], 1)
+            sha = audit_before["items"][0]["sha256"]
+
+            toggle_trusted_hash(sha, label="tool.py", path=trust_file)
+            audit_after = audit_directory(root, trusted_hashes_path=trust_file)
+            self.assertEqual(audit_after["app_flagged_count"], 0)
+            self.assertEqual(audit_after["items"][0]["flags"], ["신뢰 예외"])
+
+    def test_english_guidance_and_yara_rule_count_in_readiness(self) -> None:
+        guidance = build_actionable_guidance(
+            {"file": "C:\\x.exe", "sha256": "abc", "tools": {"yara": {"status": "ok", "output": ["hit"]}}},
+            lang="en",
+        )
+        self.assertIn("1. Why was this flagged?", guidance)
+        self.assertIn("3. How should I respond?", guidance)
+        self.assertIn("Disclaimer:", guidance)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            yara_exe = root / "yara.exe"
+            yara_exe.write_bytes(b"")
+            rules = root / "rules"
+            rules.mkdir()
+            (rules / "a.yar").write_text("rule a { condition: true }", encoding="utf-8")
+            (rules / "b.yara").write_text("rule b { condition: true }", encoding="utf-8")
+            status = inspect_tool_readiness({"yara": str(yara_exe)}, str(rules))
+            self.assertEqual(status["yara"]["status"], "ready")
+            self.assertEqual(status["yara"]["rule_count"], "2")
 
 
 if __name__ == "__main__":

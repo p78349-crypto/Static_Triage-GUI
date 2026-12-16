@@ -950,10 +950,16 @@ def inspect_tool_readiness(
         status["yara"] = {"status": "not_configured", "detail": "yara.exe missing"}
     elif rules_dir is None or not rules_dir.is_dir():
         status["yara"] = {"status": "not_configured", "detail": "YARA rules folder missing"}
-    elif not any(p.is_file() and p.suffix.lower() in {".yar", ".yara"} for p in rules_dir.rglob("*")):
-        status["yara"] = {"status": "not_configured", "detail": "No .yar/.yara rules"}
     else:
-        status["yara"] = {"status": "ready", "detail": str(yara_exe)}
+        rule_files = [p for p in rules_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".yar", ".yara"}]
+        if not rule_files:
+            status["yara"] = {"status": "not_configured", "detail": "No .yar/.yara rules"}
+        else:
+            status["yara"] = {
+                "status": "ready",
+                "detail": str(yara_exe),
+                "rule_count": str(len(rule_files)),
+            }
     return status
 
 
@@ -1021,8 +1027,11 @@ def format_unified_iocs_text(report: dict[str, Any]) -> str:
 def build_actionable_guidance(
     report: dict[str, Any],
     rea_data: dict[str, Any] | None = None,
+    lang: str = "ko",
 ) -> str:
-    """Build dual-audience (technical + plain-Korean 3-step) next-step guidance."""
+    """Build dual-audience (technical + plain 3-step) next-step guidance."""
+    if lang != "ko":
+        return _build_actionable_guidance_en(report)
     disclaimer = (
         "※ 책임 안내: 본 분석 결과와 권장 안내는 정적 지표 기반의 참고용 보조 정보이며, "
         "악성·정상 여부에 대한 보증이 아닙니다. 파일의 실행·삭제·차단·배포에 대한 최종 판단과 책임은 사용자에게 있습니다."
@@ -1172,6 +1181,163 @@ def build_actionable_guidance(
         f"• SHA-256: {sha256}",
         "",
         "3. 어떻게 대응하나요? (실행 방법)",
+        *actions,
+        "",
+        disclaimer,
+    ])
+
+
+def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
+    disclaimer = (
+        "※ Disclaimer: These static indicators and guidance are advisory only and do not guarantee "
+        "safety or malice. Final decisions and responsibility for executing, deleting, blocking, or "
+        "distributing files rest solely with the user."
+    )
+    if "items" in report:
+        flagged = report.get("app_flagged_count", report.get("flagged_count", 0))
+        root_dir = str(report.get("root") or "-")
+        items = report.get("app_items") or report.get("items", [])
+        secret_files = [it.get("rel_path") for it in items if it.get("secret_count", 0) > 0]
+        reasons: list[str] = []
+        actions: list[str] = []
+        if secret_files:
+            reasons.append(
+                f"• [Secret/Key Exposure] Key/password/token patterns detected in {len(secret_files)} file(s).\n"
+                "  → Plain explanation: Secrets written directly in code or config files can leak if shared."
+            )
+            actions.append("1) Remove exposed keys/passwords before distribution and move them to environment variables.")
+        if flagged:
+            reasons.append(
+                f"• [Flagged Files: {flagged}] Files contain risky APIs, high entropy, or security keywords.\n"
+                "  → Plain explanation: These may be normal code or potential false positives/exposures needing review."
+            )
+            actions.append("2) Review flagged items in the Folder Audit tab to confirm they are expected.")
+        else:
+            reasons.append(
+                "• [Clean Audit] No exposed secrets or major risk flags were found.\n"
+                "  → Plain explanation: No obvious distribution blockers were detected in this scan."
+            )
+            actions.append("1) Save the audit report if needed before release.")
+        return "\n".join([
+            "=== [Recommended Next Steps — Technical + User Guidance] ===",
+            "1. Why was this flagged?",
+            *reasons,
+            "",
+            f"2. Where is it?\n• Folder: {root_dir}"
+            + (f"\n• Example secret files: {', '.join(str(x) for x in secret_files[:5])}" if secret_files else ""),
+            "",
+            "3. How should I respond?",
+            *actions,
+            "",
+            disclaimer,
+        ])
+
+    if report.get("kind") == "local_pc_audit":
+        diff = report.get("baseline_diff") or {}
+        exposed = report.get("exposed_ports_count", 0)
+        new_ports = diff.get("new_exposed_ports", [])
+        new_reg = diff.get("new_startup_registry", [])
+        new_files = diff.get("new_startup_files", [])
+        reasons = []
+        actions = []
+        if new_ports or new_reg or new_files:
+            reasons.append(
+                f"• [Baseline Diff] {len(new_ports)} new external port(s), {len(new_reg)} startup registry item(s), "
+                f"and {len(new_files)} startup file(s) added.\n"
+                "  → Plain explanation: New auto-start entries or external network listeners appeared since your saved baseline."
+            )
+            actions.append("1) Check the PID and executable path in the Local PC Audit tab.")
+            actions.append("2) If unfamiliar, stop or block the program and inspect the file separately.")
+        elif exposed > 0:
+            reasons.append(
+                f"• [Listening Ports: 0.0.0.0/:: ({exposed})] Open ports are reachable from the network.\n"
+                "  → Plain explanation: Services on this PC are accepting external connections."
+            )
+            actions.append("1) Verify each listening process in Local PC Audit and close unneeded services.")
+            actions.append("2) Save a PC baseline if the current state is expected.")
+        else:
+            reasons.append(
+                "• [Clean PC Baseline] No unusual external ports or new startup items found.\n"
+                "  → Plain explanation: No suspicious changes were detected in this quick check."
+            )
+            actions.append("1) Run periodic PC audits to track future changes.")
+        return "\n".join([
+            "=== [Recommended Next Steps — Technical + User Guidance] ===",
+            "1. Why was this flagged?",
+            *reasons,
+            "",
+            "2. Where is it?\n• Local PC (Listening ports · Run registry · Startup folder · Downloads · Scheduled tasks)",
+            "",
+            "3. How should I respond?",
+            *actions,
+            "",
+            disclaimer,
+        ])
+
+    target_path = str(report.get("file") or "-")
+    sha256 = str(report.get("sha256") or "-")
+    overall = compute_overall_triage_summary(report)
+    packer = report.get("packer") or {}
+    likely_packed = bool(packer.get("likely_packed"))
+    entropy = packer.get("entropy", "-")
+    rea_summary = report.get("rea") or {}
+    signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
+    stages = (report.get("pipeline") or {}).get("stages") or []
+    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled"}]
+
+    reasons = []
+    actions = []
+    if overall["yara_matches"] > 0:
+        reasons.append(
+            f"• [YARA Match: {overall['yara_matches']}] Matched configured YARA signature rules.\n"
+            "  → Plain explanation: Patterns known from suspicious or malicious files were found."
+        )
+    if likely_packed:
+        reasons.append(
+            f"• [Likely Packed / Entropy: {entropy}] File may be compressed or encrypted (packed).\n"
+            "  → Plain explanation: Hidden contents limit what static analysis can see."
+        )
+    if overall["capa_rules"] > 0 or (overall["risk_score"] is not None and overall["risk_score"] >= 5):
+        reasons.append(
+            f"• [Capability / Risk API] Decepticon risk {overall['risk_score'] if overall['risk_score'] is not None else '-'}, "
+            f"CAPA {overall['capa_rules']}, FLOSS obfuscated {overall['floss_obfuscated']}.\n"
+            "  → Plain explanation: Contains sensitive capabilities such as network, file, or process control."
+        )
+    if signed is False:
+        reasons.append(
+            "• [Unsigned Binary] No valid Authenticode signature detected.\n"
+            "  → Plain explanation: Publisher identity is unverified; confirm the download source."
+        )
+    if not reasons:
+        reasons.append(
+            "• [Low Static Signal] No strong malicious pattern or high-risk API combination detected.\n"
+            "  → Plain explanation: Static indicators look quiet, but always verify unknown sources."
+        )
+
+    if overall["severity"] == "high":
+        actions.append("1) [Do Not Run] Avoid double-clicking or executing this file.")
+        actions.append("2) [Locate & Quarantine] Use 'Actions ▾ → Open File Location', then delete or quarantine if untrusted.")
+        actions.append("3) [Verify] Copy SHA-256 for reputation lookup or copy to Decepticon workspace for deeper review.")
+    elif overall["severity"] == "medium":
+        actions.append("1) [Hold Execution] Confirm the file came from an official, trusted publisher.")
+        actions.append("2) [Scan Further] Run an antivirus full scan and save this report for reference.")
+    else:
+        actions.append("1) Indicators are low-risk, but verify the source before running downloaded files.")
+
+    if incomplete:
+        actions.append(f"※ Note: {', '.join(incomplete)} did not complete. Configure paths/rules in Control Panel to re-run.")
+
+    mode_note = "Safe Copy Analysis" if report.get("analysis_mode") == "safe_copy" else "Read-Only Analysis"
+    return "\n".join([
+        "=== [Recommended Next Steps — Technical + User Guidance] ===",
+        "1. Why was this flagged?",
+        *reasons,
+        "",
+        f"2. Where is it? ({mode_note})",
+        f"• File path: {target_path}",
+        f"• SHA-256: {sha256}",
+        "",
+        "3. How should I respond?",
         *actions,
         "",
         disclaimer,
@@ -1524,11 +1690,13 @@ def audit_directory(
     *,
     respect_gitignore: bool = False,
     source_only: bool = False,
+    trusted_hashes_path: Path | None = None,
 ) -> dict[str, Any]:
     """Scan a distribution folder for pre-release security/exposure posture."""
     rows: list[dict[str, Any]] = []
     skipped_runtime = 0
     gi_patterns = _load_gitignore_patterns(root_dir) if respect_gitignore else []
+    trusted_hashes = load_trusted_hashes(trusted_hashes_path)
 
     for path in sorted(root_dir.rglob("*")):
         if not path.is_file():
@@ -1581,6 +1749,11 @@ def audit_directory(
         rel_parts_lower = {part.lower() for part in Path(rel).parts[:-1]}
         is_runtime = bool(rel_parts_lower & RUNTIME_PATH_PARTS)
         is_binary = ext in BINARY_EXTENSIONS
+        is_trusted = str(rep.get("sha256", "")).lower() in trusted_hashes
+        if is_trusted:
+            final_flags = ["신뢰 예외"]
+        else:
+            final_flags = flags if flags else ["양호"]
         rows.append(
             {
                 "rel_path": rel,
@@ -1589,12 +1762,13 @@ def audit_directory(
                 "is_runtime": is_runtime,
                 "is_binary": is_binary,
                 "size_bytes": rep["size_bytes"],
+                "sha256": rep["sha256"],
                 "entropy": ent,
                 "risk_score": risk,
                 "secret_count": secret_cnt,
                 "security_hint_count": hint_cnt,
                 "net_count": net_cnt,
-                "flags": flags if flags else ["양호"],
+                "flags": final_flags,
             }
         )
 
@@ -1602,8 +1776,8 @@ def audit_directory(
     runtime_items = [r for r in rows if r["is_runtime"]]
     source_items = [r for r in app_items if not r["is_binary"]]
     binary_items = [r for r in app_items if r["is_binary"]]
-    flagged = [r for r in rows if r["flags"] != ["양호"]]
-    app_flagged = [r for r in app_items if r["flags"] != ["양호"]]
+    flagged = [r for r in rows if r["flags"] not in (["양호"], ["신뢰 예외"])]
+    app_flagged = [r for r in app_items if r["flags"] not in (["양호"], ["신뢰 예외"])]
     return {
         "root": str(root_dir),
         "respect_gitignore": respect_gitignore,
@@ -1717,7 +1891,12 @@ def fetch_llm_models(base_url: str, timeout: int = 3) -> tuple[bool, list[str]]:
     return ok, models
 
 
-def render_markdown_report(report: dict[str, Any], ai_summary: str = "") -> str:
+def render_markdown_report(
+    report: dict[str, Any],
+    ai_summary: str = "",
+    *,
+    lang: str = "ko",
+) -> str:
     """Render single-file, folder-audit, or PC-audit report as Markdown."""
     lines: list[str] = ["# Static_Triage-GUI Report\n"]
     if "items" in report:
@@ -1743,7 +1922,7 @@ def render_markdown_report(report: dict[str, Any], ai_summary: str = "") -> str:
         lines.append(f"- **File**: `{report.get('file')}`")
         lines.append(f"- **SHA-256**: `{report.get('sha256')}`")
         lines.append(f"- **Risk Score**: {report.get('symbols', {}).get('risk_score', 0)}")
-    guidance = build_actionable_guidance(report)
+    guidance = build_actionable_guidance(report, lang=lang)
     lines.append("\n## Recommended Next Steps\n")
     lines.append(guidance)
     if ai_summary:
@@ -1916,10 +2095,15 @@ def _render_folder_table_html(items: list[dict[str, Any]]) -> str:
     )
 
 
-def render_html_report(report: dict[str, Any], ai_summary: str = "") -> str:
+def render_html_report(
+    report: dict[str, Any],
+    ai_summary: str = "",
+    *,
+    lang: str = "ko",
+) -> str:
     """Render a self-contained offline HTML triage report (portrait/landscape/full-width)."""
     esc = html.escape
-    guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report))}</pre>"
+    guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
     ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
     if "items" in report:
         title = f"Folder Audit — {report.get('root', '')}"
@@ -1963,12 +2147,13 @@ def export_html_bundle(
     report: dict[str, Any],
     ai_summary: str = "",
     *,
+    lang: str = "ko",
     max_bytes: int = HTML_SPLIT_MAX_BYTES,
     max_folder_items: int = HTML_SPLIT_MAX_ITEMS,
 ) -> list[Path]:
     """Export HTML report, automatically splitting large reports into linked part files."""
     esc = html.escape
-    single_html = render_html_report(report, ai_summary)
+    single_html = render_html_report(report, ai_summary, lang=lang)
     single_bytes = single_html.encode("utf-8")
     if single_bytes.decode("utf-8") != single_html:
         raise ValueError("HTML UTF-8 검증에 실패했습니다.")
@@ -2018,7 +2203,7 @@ def export_html_bundle(
                     f"<h2>{esc(name.upper())} 상세 결과</h2><pre>{esc(format_extension_tool_display(name, res))}</pre>",
                 ))
         pipeline_html = _render_pipeline_html_table(report)
-        guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report))}</pre>"
+        guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
         ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
         index_summary = f"{guidance_block}{pipeline_html}{ai_block}"
 
@@ -2519,6 +2704,25 @@ def main() -> int:
         default="",
         help="결과 저장 경로 (.json, .html, .md 지원)",
     )
+    parser.add_argument(
+        "--all-tools",
+        action="store_true",
+        help="단일 파일 분석 시 5개 도구(decepticon,rea,capa,floss,yara) 순차 실행",
+    )
+    parser.add_argument(
+        "--tools",
+        default="",
+        help="단일 파일 분석 시 실행할 도구 목록 (쉼표 구분: decepticon,rea,capa,floss,yara)",
+    )
+    parser.add_argument("--capa-exe", default="", help="CAPA 실행 파일 경로")
+    parser.add_argument("--floss-exe", default="", help="FLOSS 실행 파일 경로")
+    parser.add_argument("--yara-exe", default="", help="YARA 실행 파일 경로")
+    parser.add_argument("--yara-rules", default="", help="YARA 룰 폴더 경로")
+    parser.add_argument(
+        "--no-safe-copy",
+        action="store_true",
+        help="임시 복사본 대신 원본 파일 직접 읽기 전용 분석",
+    )
     args = parser.parse_args()
 
     target = Path(args.target).expanduser().resolve()
@@ -2555,9 +2759,31 @@ def main() -> int:
         print(f"오류: 파일 또는 폴더를 찾을 수 없습니다 -> {target}", file=sys.stderr)
         return 1
 
-    report = analyze_file(target, min_str_len=args.min_str_len)
-    print("=== [1] 정적 분석 결과 (Decepticon Reversing Modules) ===")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.all_tools or args.tools.strip():
+        selected = (
+            list(ALL_PIPELINE_TOOLS)
+            if args.all_tools
+            else [t.strip().lower() for t in args.tools.split(",") if t.strip()]
+        )
+        exec_paths = {
+            "capa": args.capa_exe,
+            "floss": args.floss_exe,
+            "yara": args.yara_exe,
+        }
+        analysis = run_selected_pipeline(
+            target,
+            selected,
+            exec_paths,
+            args.yara_rules,
+            use_safe_copy=not args.no_safe_copy,
+        )
+        report = analysis["report"]
+        print("=== [1] 5-Tool 파이프라인 분석 결과 ===")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        report = analyze_file(target, min_str_len=args.min_str_len)
+        print("=== [1] 정적 분석 결과 (Decepticon Reversing Modules) ===")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
 
     summary = ""
     if args.llm_url:
@@ -2569,12 +2795,14 @@ def main() -> int:
         out_path = Path(args.out).expanduser().resolve()
         ext = out_path.suffix.lower()
         if ext == ".html":
-            out_path.write_text(render_html_report(report, summary), encoding="utf-8")
+            written = export_html_bundle(out_path, report, summary)
+            print(f"\n[저장 완료] {', '.join(str(p) for p in written)}")
         elif ext == ".md":
-            out_path.write_text(render_markdown_report(report, summary), encoding="utf-8")
+            write_atomic_bytes(out_path, render_markdown_report(report, summary).encode("utf-8"))
+            print(f"\n[저장 완료] {out_path}")
         else:
-            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\n[저장 완료] {out_path}")
+            write_atomic_bytes(out_path, json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
+            print(f"\n[저장 완료] {out_path}")
 
     interesting = report.get("interesting_strings", {})
     secret_cnt = len(interesting.get("secret", [])) + len(interesting.get("crypto", []))
