@@ -5,7 +5,8 @@
 **5개의 오픈소스 보안·리버싱 도구(Decepticon · REA · CAPA · FLOSS · YARA)를 하나로 통합**해 만든 순수 Python 3.12 + Tkinter 기반 **로컬 정적 보안점검 · 폴더 점검 · PC 점검 · 로컬 LLM 트리아지 GUI**입니다.
 단일 도구의 탐지 공백을 줄이기 위해 **메타/패커 분석(Decepticon) → PE 심층/보안완화(REA) → 행위 능력(CAPA) → 난독화 문자열(FLOSS) → 시그니처 룰(YARA)** 5단계를 순차 실행하며, 별도 서드파티 Python 패키지나 Docker 없이 오프라인·저사양 PC에서도 동작합니다.
 
-![Decepticon + REA Triage GUI](./assets/screenshot.png)
+![Static_Triage-GUI](./assets/screenshot.png)
+![Static_Triage-GUI 제어판](./assets/screenshot_control_panel.png)
 
 ## 주요 기능
 

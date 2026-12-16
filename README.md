@@ -6,7 +6,8 @@ A lightweight pure **Python 3.12 + Tkinter** security inspection GUI that **unif
 **Metadata/Packer (Decepticon) → PE Hardening/Certs (REA) → Capabilities (CAPA) → Obfuscated Strings (FLOSS) → Signature Rules (YARA)**.
 Requires **zero third-party Python packages** or Docker, works offline on low-spec PCs, and discovers the 5 tool folders automatically.
 
-![Decepticon + REA Triage GUI](./assets/screenshot.png)
+![Static_Triage-GUI](./assets/screenshot.png)
+![Static_Triage-GUI Control Panel](./assets/screenshot_control_panel.png)
 
 ## Key Features
 
