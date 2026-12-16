@@ -5,6 +5,8 @@
 A lightweight pure **Python 3.12 + Tkinter** GUI for local static binary/script triage, folder auditing, PC baseline checks, and optional local OpenAI-compatible LLM summarization.
 Requires **zero third-party Python packages** and automatically discovers upstream `Decepticon` and `REA` repositories placed in local subfolders (`Decepticon/`, `rea/`) or sibling directories.
 
+![Decepticon + REA Triage GUI](./assets/screenshot.png)
+
 ## Key Features
 
 - **Functional Ribbon UI**: `File Triage`, `Folder Audit`, `PC · Watch`, and `Settings · AI` tabs with **15 languages**, **5 themes**, **8px rounded buttons**, `F11` full screen, windowless `Start_GUI.vbs`, and daily `logs/`.

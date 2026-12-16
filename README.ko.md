@@ -5,6 +5,8 @@
 순수 Python 3.12 + Tkinter 기반의 **로컬 정적 분석 · 폴더 점검 · PC 점검 · 로컬 LLM 트리아지 GUI**입니다.
 별도의 서드파티 Python 패키지나 Docker 없이 실행되며, `Decepticon`과 `REA` 원본 저장소를 하위 폴더(`Decepticon/`, `rea/`)에 내려받아 자동 연동하는 구조로 설계되었습니다.
 
+![Decepticon + REA Triage GUI](./assets/screenshot.png)
+
 ## 주요 기능
 
 - **기능별 1단 리본 UI**: `파일 분석` · `폴더 점검` · `PC · 감시` · `설정 · AI` 4개 탭, **15개국어**, **5종 테마**, **8px 라운드 버튼**, `F11` 전체 화면, 무창 실행(`Start_GUI.vbs`) 및 `logs/` 일별 로그 기록.
