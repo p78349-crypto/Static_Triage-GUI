@@ -862,6 +862,7 @@ class TriageApp:
         for idx, name in enumerate(("pipeline", "capa", "floss", "yara")):
             self.tool_results_notebook.tab(idx, text=self._t(f"tool_{name}"))
 
+        self._refresh_tool_readiness()
         self._update_llm_badge(self._llm_ok, count=self._llm_count)
         if not self._last_report:
             self.status_var.set(self._t("status_ready"))
@@ -890,7 +891,7 @@ class TriageApp:
         if current and current not in candidates:
             candidates.insert(0, current)
         if not candidates:
-            menu.add_command(label="(연결된 서버 모델 없음 — 직접 입력 가능)", state="disabled")
+            menu.add_command(label=self._t("model_none_hint"), state="disabled")
         else:
             for name in candidates:
                 menu.add_command(label=name, command=lambda n=name: self._select_model(n))
@@ -950,7 +951,7 @@ class TriageApp:
             "yara": "YARA",
         }
         parts = [
-            f"{short_labels[n]}:{'준비' if readiness[n]['status'] == 'ready' else '미설정'}"
+            f"{short_labels[n]}:{self._t('readiness_ready') if readiness[n]['status'] == 'ready' else self._t('readiness_missing')}"
             for n in ALL_PIPELINE_TOOLS
         ]
         self.tool_readiness_var.set(" | ".join(parts))
@@ -978,14 +979,14 @@ class TriageApp:
             activeforeground=t["accent_fg"],
             font=FONT_UI,
         )
-        menu.add_command(label="AI만 재요약 (기존 결과 활용)", command=self.reanalyze_ai_only)
+        menu.add_command(label=self._t("act_reanalyze_ai"), command=self.reanalyze_ai_only)
         menu.add_separator()
-        menu.add_command(label="SHA-256 복사", command=self.copy_sha256)
-        menu.add_command(label="AI 요약 / 안내 복사", command=self.copy_ai_summary)
-        menu.add_command(label="통합 IOC 복사", command=self.copy_unified_iocs)
+        menu.add_command(label=self._t("act_copy_sha"), command=self.copy_sha256)
+        menu.add_command(label=self._t("act_copy_ai"), command=self.copy_ai_summary)
+        menu.add_command(label=self._t("act_copy_ioc"), command=self.copy_unified_iocs)
         menu.add_separator()
-        menu.add_command(label="파일 위치 열기 (실행 안 함)", command=self.open_target_location)
-        menu.add_command(label="저장된 JSON 불러오기", command=self.load_saved_json_report)
+        menu.add_command(label=self._t("act_open_loc"), command=self.open_target_location)
+        menu.add_command(label=self._t("act_load_json"), command=self.load_saved_json_report)
 
         hist_menu = tk.Menu(
             menu,
@@ -998,7 +999,7 @@ class TriageApp:
         )
         history = load_recent_history()
         if not history:
-            hist_menu.add_command(label="(최근 분석 이력 없음)", state="disabled")
+            hist_menu.add_command(label=self._t("act_recent_empty"), state="disabled")
         else:
             for idx, item in enumerate(history):
                 label = f"{item.get('timestamp', '')} — {Path(str(item.get('file') or '-')).name}"
@@ -1006,13 +1007,13 @@ class TriageApp:
                     label=label,
                     command=lambda entry=item: self._load_history_entry(entry),
                 )
-        menu.add_cascade(label="최근 분석 이력 (10건)", menu=hist_menu)
+        menu.add_cascade(label=self._t("act_recent_hist"), menu=hist_menu)
 
         sha = str((self._last_report or {}).get("sha256") or "")
         trusted_label = (
-            "신뢰 파일 예외 해제 (SHA-256)"
+            self._t("act_trust_remove")
             if sha and is_trusted_hash(sha)
-            else "신뢰 파일 예외 등록 (SHA-256)"
+            else self._t("act_trust_add")
         )
         menu.add_separator()
         menu.add_command(label=trusted_label, command=self.toggle_current_trusted_hash)
