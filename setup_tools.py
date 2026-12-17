@@ -170,16 +170,40 @@ def install_rules(root: Path, yara: Path) -> Path:
     return target
 
 
-def main() -> None:
+def install_floss_venv(root: Path) -> Path:
+    """Install flare-floss==3.2.0 into managed_tools/floss_venv so signed python.exe runs it."""
+    venv_dir = root / "floss_venv"
+    py_exe = venv_dir / "Scripts" / "python.exe"
+    if not py_exe.is_file():
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    subprocess.run(
+        [str(py_exe), "-m", "pip", "install", "flare-floss==3.2.0"],
+        check=True,
+        env=env,
+    )
+    subprocess.run([str(py_exe), "-m", "floss", "--version"], check=True)
+    return py_exe
+
+
+def main(argv: list[str] | None = None) -> None:
     if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
         raise RuntimeError("This installer requires 64-bit x86 Windows.")
     if _is_link(ROOT):
         raise ValueError(f"Managed tools directory is a link: {ROOT}")
+    args = list(sys.argv[1:] if argv is None else argv)
+    use_floss_venv = "--floss-venv" in args
     ROOT.mkdir(exist_ok=True)
     installed = {}
     for name in TOOLS:
+        if name == "floss" and use_floss_venv:
+            continue
         print(f"{name.upper()} 설치 및 확인 중...", flush=True)
         installed[name] = install_binary(ROOT, name)
+    if use_floss_venv:
+        print("FLOSS Python 모듈(floss_venv) 설치 및 확인 중...", flush=True)
+        installed["floss"] = install_floss_venv(ROOT)
     print("제한된 YARA 시작 규칙 설치 및 확인 중...", flush=True)
     install_rules(ROOT, installed["yara"])
     print("설치 완료. 도구 인식을 위해 앱을 다시 실행하세요.", flush=True)
