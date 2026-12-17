@@ -339,6 +339,26 @@ class HashIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(entry["result"], {"status": "ok"})
 
+    def test_format_comparison_lists_all_paths_without_truncation(self) -> None:
+        from hash_integrity.render import format_comparison
+
+        unchanged = [f"dir/file_{i:03d}.txt" for i in range(150)]
+        text = format_comparison({
+            "root": "C:/sample",
+            "baseline_file": "baseline.json",
+            "algorithm": "SHA-256",
+            "comparison_mode": "full",
+            "scanned_count": 150,
+            "unchanged_count": 150,
+            "modified": [],
+            "added": [],
+            "removed": [],
+            "unchanged_files": unchanged,
+            "reused_files": [],
+        })
+        self.assertIn("dir/file_149.txt", text)
+        self.assertNotIn("... 외", text)
+
 
 if __name__ == "__main__":
     unittest.main()

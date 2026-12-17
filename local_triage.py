@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
@@ -33,6 +34,13 @@ from hash_integrity.fast_compare import (
 )
 from hash_integrity.history import append_history
 from hash_integrity.markdown import comparison_markdown
+from hash_integrity.render import format_comparison
+from web_report_search import (
+    add_line_anchors,
+    build_index_search_section,
+    extract_part_search_entries,
+    search_css_and_highlight_js,
+)
 
 try:
     import winreg
@@ -212,6 +220,18 @@ def configure_analysis_repositories(repository_dirs: dict[str, str | Path]) -> N
     )
 
 
+def default_yara_rules_path() -> str:
+    """Return the managed YARA rules folder when it exists and contains rules."""
+    rules_dir = _BASE_DIR / "managed_tools" / "yara-rules"
+    if not rules_dir.is_dir():
+        return ""
+    has_rules = any(
+        path.is_file() and path.suffix.lower() in {".yar", ".yara"}
+        for path in rules_dir.rglob("*")
+    )
+    return str(rules_dir) if has_rules else ""
+
+
 def discover_tool_executables(
     search_root: str | Path | None = None,
     repository_dirs: dict[str, str | Path] | None = None,
@@ -252,6 +272,14 @@ def discover_tool_executables(
             Path("windows") / "vs2022" / "yara" / "x64" / "Release" / "yara.exe",
         ),
     }
+    managed_candidates = {
+        "capa": (_BASE_DIR / "managed_tools" / "capa" / "capa.exe",),
+        "floss": (_BASE_DIR / "managed_tools" / "floss" / "floss.exe",),
+        "yara": (
+            _BASE_DIR / "managed_tools" / "yara" / "yara64.exe",
+            _BASE_DIR / "managed_tools" / "yara" / "yara.exe",
+        ),
+    }
     discovered: dict[str, str] = {}
     for name, (env_key, *commands) in _TOOL_COMMANDS.items():
         configured = os.environ.get(f"{env_key.upper()}_EXE", "").strip()
@@ -265,6 +293,12 @@ def discover_tool_executables(
             continue
         for relative in candidates_by_tool[name]:
             candidate = project_dirs[name] / relative
+            if candidate.is_file():
+                discovered[name] = str(candidate.resolve())
+                break
+        if name in discovered:
+            continue
+        for candidate in managed_candidates[name]:
             if candidate.is_file():
                 discovered[name] = str(candidate.resolve())
                 break
@@ -410,7 +444,8 @@ def _execute_extension_tool(
     elif name == "floss":
         args = [str(executable), "--quiet", "--json", target_path]
     else:
-        rules_dir = Path(yara_rules_path).expanduser() if yara_rules_path.strip() else None
+        raw_rules = yara_rules_path.strip() or default_yara_rules_path()
+        rules_dir = Path(raw_rules).expanduser() if raw_rules else None
         if rules_dir is None or not rules_dir.is_dir():
             result["summary"] = "YARA rules folder is not configured or does not exist."
             return result
@@ -438,7 +473,7 @@ def _execute_extension_tool(
     returncode, raw_stdout, raw_stderr, err_kind = _run_subprocess_cancellable(
         args,
         timeout=_TOOL_TIMEOUT_SECONDS,
-        cwd=str(Path(yara_rules_path).resolve()) if name == "yara" else None,
+        cwd=str(rules_dir.resolve()) if name == "yara" and rules_dir is not None else None,
         cancel_event=cancel_event,
     )
     if err_kind == "cancelled":
@@ -798,15 +833,19 @@ def run_five_tool_analysis(
     )
 
 
-def summarize_floss_output(output: Any, limit: int = 35) -> dict[str, Any]:
-    """Extract high-signal FLOSS strings (decoded/stack/tight + IOCs), filtering static noise."""
+def summarize_floss_output(
+    output: Any,
+    limit: int | None = 35,
+    max_str_len: int | None = 160,
+) -> dict[str, Any]:
+    """Extract compact or full FLOSS decoded/stack/tight/interesting static strings."""
     if not isinstance(output, dict):
         return {"decoded": [], "stack": [], "tight": [], "interesting_static": [], "counts": {}}
     strings_sec = output.get("strings") or {}
     if not isinstance(strings_sec, dict):
         return {"decoded": [], "stack": [], "tight": [], "interesting_static": [], "counts": {}}
 
-    def _collect(key: str, cap: int) -> list[str]:
+    def _collect(key: str, cap: int | None) -> list[str]:
         items = strings_sec.get(key) or []
         out: list[str] = []
         seen: set[str] = set()
@@ -815,8 +854,8 @@ def summarize_floss_output(output: Any, limit: int = 35) -> dict[str, Any]:
             val = (val or "").strip()
             if val and val not in seen:
                 seen.add(val)
-                out.append(val[:160])
-            if len(out) >= cap:
+                out.append(val[:max_str_len] if max_str_len is not None else val)
+            if cap is not None and len(out) >= cap:
                 break
         return out
 
@@ -839,8 +878,10 @@ def summarize_floss_output(output: Any, limit: int = 35) -> dict[str, Any]:
             or any(kw in low for kw in SECURITY_KEYWORDS)
         ):
             seen_static.add(val)
-            interesting_static.append(val[:160])
-        if len(interesting_static) >= limit:
+            interesting_static.append(
+                val[:max_str_len] if max_str_len is not None else val
+            )
+        if limit is not None and len(interesting_static) >= limit:
             break
 
     counts = {
@@ -963,12 +1004,10 @@ def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str
         if name == "capa" and isinstance(output, dict):
             rules = list((output.get("rules") or {}).keys())
             lines.append(f"\n[탐지된 기능 ({len(rules)}건)]")
-            for r in rules[:40]:
+            for r in rules:
                 lines.append(f"  - {r}")
-            if len(rules) > 40:
-                lines.append(f"  ... 외 {len(rules) - 40}건")
         elif name == "floss":
-            fs = summarize_floss_output(output, limit=25)
+            fs = summarize_floss_output(output, limit=None, max_str_len=None)
             cnt = fs["counts"]
             lines.append(
                 f"\n[문자열 통계] static={cnt.get('static', 0)} / "
@@ -987,7 +1026,7 @@ def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str
                         lines.append(f"  {v}")
         elif name == "yara" and isinstance(output, list):
             lines.append(f"\n[매칭 룰 ({len(output)}건)]")
-            for m in output[:50]:
+            for m in output:
                 lines.append(f"  - {m}")
 
     lines.append("\n=== 원본 JSON ===")
@@ -1023,7 +1062,8 @@ def inspect_tool_readiness(
         )
 
     yara_exe = _resolve_tool_executable("yara", executable_paths.get("yara", ""))
-    rules_dir = Path(yara_rules_path).expanduser() if yara_rules_path.strip() else None
+    raw_rules = yara_rules_path.strip() or default_yara_rules_path()
+    rules_dir = Path(raw_rules).expanduser() if raw_rules else None
     if yara_exe is None:
         status["yara"] = {"status": "not_configured", "detail": "yara.exe missing"}
     elif rules_dir is None or not rules_dir.is_dir():
@@ -1050,7 +1090,9 @@ def extract_unified_iocs(report: dict[str, Any]) -> dict[str, Any]:
     floss_obf: list[str] = []
     floss_res = tools.get("floss") or {}
     if floss_res.get("status") == "ok":
-        fs = summarize_floss_output(floss_res.get("output"), limit=30)
+        fs = summarize_floss_output(
+            floss_res.get("output"), limit=None, max_str_len=None
+        )
         for key in ("decoded", "stack", "tight", "interesting_static"):
             for val in fs[key]:
                 if val not in floss_obf:
@@ -1059,23 +1101,23 @@ def extract_unified_iocs(report: dict[str, Any]) -> dict[str, Any]:
     yara_hits: list[str] = []
     yara_res = tools.get("yara") or {}
     if yara_res.get("status") == "ok" and isinstance(yara_res.get("output"), list):
-        yara_hits = list(yara_res["output"])[:50]
+        yara_hits = list(yara_res["output"])
 
     capa_rules: list[str] = []
     capa_res = tools.get("capa") or {}
     if capa_res.get("status") == "ok" and isinstance(capa_res.get("output"), dict):
-        capa_rules = list((capa_res["output"].get("rules") or {}).keys())[:50]
+        capa_rules = list((capa_res["output"].get("rules") or {}).keys())
 
     return {
         "file": report.get("file", ""),
         "sha256": report.get("sha256", ""),
         "imphash": rea.get("imphash", ""),
-        "urls": list(interesting.get("url") or [])[:30],
-        "ips": list(interesting.get("ip") or [])[:30],
-        "emails": list(interesting.get("email") or [])[:20],
+        "urls": list(interesting.get("url") or []),
+        "ips": list(interesting.get("ip") or []),
+        "emails": list(interesting.get("email") or []),
         "yara_matches": yara_hits,
         "capa_rules": capa_rules,
-        "floss_strings": floss_obf[:40],
+        "floss_strings": floss_obf,
     }
 
 
@@ -1670,7 +1712,7 @@ def analyze_file(
                     raw = raw_bytes.decode("utf-8")
                 except UnicodeDecodeError:
                     raw = raw_bytes.decode("cp949", errors="replace")
-            result["script_preview"] = raw[:6000]
+            result["script_preview"] = raw
         except OSError:
             pass
 
@@ -2764,6 +2806,7 @@ def _html_shell(
         "<button type='button' onclick='window.print()'>인쇄 / PDF</button>"
         "</div>"
     )
+    extra_css, hl_js = search_css_and_highlight_js()
     style = (
         "<style id='page-rule'>@page{size:A4 portrait;margin:14mm}</style>"
         "<style>"
@@ -2797,6 +2840,7 @@ def _html_shell(
         "pre{background:#f8fafc;border:1px solid #e2e8f0;padding:10px;border-radius:6px;"
         "white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font-family:Consolas,monospace;font-size:12px}"
         "code{font-family:Consolas,monospace;overflow-wrap:anywhere}"
+        f"{extra_css}"
         "@media print{body{background:#fff;padding:0}.sheet{max-width:none!important;padding:0;box-shadow:none;border-radius:0}.no-print{display:none!important}}"
         "</style>"
     )
@@ -2808,6 +2852,7 @@ def _html_shell(
         "if(r){r.textContent=mode==='landscape'?'@page{size:A4 landscape;margin:12mm}':'@page{size:A4 portrait;margin:14mm}';}"
         "}"
         "</script>"
+        f"{hl_js}"
     )
     return (
         "<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
@@ -2849,11 +2894,11 @@ def _render_pipeline_html_table(report: dict[str, Any]) -> str:
 def _render_folder_table_html(items: list[dict[str, Any]]) -> str:
     esc = html.escape
     rows: list[str] = []
-    for it in items:
+    for row_idx, it in enumerate(items, start=1):
         flags = esc(", ".join(it.get("flags", [])))
         cls = "ok" if it.get("flags") == ["양호"] else "warn"
         rows.append(
-            f"<tr class='{cls}'><td><code>{esc(str(it.get('rel_path')))}</code></td>"
+            f"<tr id='line-{row_idx}' class='{cls}'><td><code>{esc(str(it.get('rel_path')))}</code></td>"
             f"<td>{it.get('size_bytes', 0)}</td><td>{it.get('mtime_ns', '')}</td>"
             f"<td><code>{esc(str(it.get('sha256', '')))}</code></td>"
             f"<td><code>{esc(str(it.get('sha512', '')))}</code></td>"
@@ -2974,7 +3019,7 @@ def export_html_bundle(
         write_atomic_bytes(target, single_bytes)
         return [target]
 
-    parts: list[tuple[str, str]] = []
+    parts: list[tuple[str, str, list[tuple[int, str]]]] = []
     if "items" in report:
         title = f"Folder Audit — {report.get('root', '')}"
         meta = (
@@ -2986,11 +3031,39 @@ def export_html_bundle(
         for idx in range(0, max(1, len(folder_items)), chunk_size):
             chunk = folder_items[idx : idx + chunk_size]
             part_num = (idx // chunk_size) + 1
+            raw_lines = [
+                (
+                    row_i,
+                    json.dumps(it, ensure_ascii=False),
+                )
+                for row_i, it in enumerate(chunk, start=1)
+            ]
             parts.append((
                 f"파트 {part_num} ({idx + 1}~{idx + len(chunk)}번 항목)",
                 f"<h2>점검 항목 ({idx + 1}~{idx + len(chunk)})</h2>{_render_folder_table_html(chunk)}",
+                raw_lines,
             ))
         index_summary = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
+    elif report.get("kind") == "file_integrity_comparison":
+        title = f"Hash Comparison — {report.get('root', '')}"
+        meta = (
+            f"Scanned: {report.get('scanned_count', 0)} | "
+            f"Modified: {len(report.get('modified', []))} | "
+            f"Added: {len(report.get('added', []))} | "
+            f"Removed: {len(report.get('removed', []))} (분할 저장)"
+        )
+        comp_lines = format_comparison(report).splitlines()
+        chunk_lines = max(100, max_folder_items)
+        for idx in range(0, max(1, len(comp_lines)), chunk_lines):
+            chunk_txt = "\n".join(comp_lines[idx : idx + chunk_lines])
+            anchored_html, raw_lines = add_line_anchors(chunk_txt)
+            part_num = (idx // chunk_lines) + 1
+            parts.append((
+                f"비교 파트 {part_num} ({idx + 1}~{idx + len(raw_lines)}줄)",
+                f"<h2>해시 비교 상세 ({idx + 1}~{idx + len(raw_lines)}줄)</h2><pre>{anchored_html}</pre>",
+                raw_lines,
+            ))
+        index_summary = ""
     else:
         title = f"Triage Report — {report.get('file') or report.get('kind') or 'Report'}"
         overall = compute_overall_triage_summary(report)
@@ -3002,15 +3075,23 @@ def export_html_bundle(
         base_info = {
             k: v for k, v in report.items() if k != "tools"
         }
+        base_anchored, base_lines = add_line_anchors(
+            json.dumps(base_info, ensure_ascii=False, indent=2)
+        )
         parts.append((
             "기본 정적 지표 / REA / 메타 JSON",
-            f"<h2>기본 정적 및 REA 상세</h2><pre>{esc(json.dumps(base_info, ensure_ascii=False, indent=2))}</pre>",
+            f"<h2>기본 정적 및 REA 상세</h2><pre>{base_anchored}</pre>",
+            base_lines,
         ))
         for name, res in (report.get("tools") or {}).items():
             if isinstance(res, dict):
+                tool_anchored, tool_lines = add_line_anchors(
+                    format_extension_tool_display(name, res)
+                )
                 parts.append((
                     f"{name.upper()} 상세 결과",
-                    f"<h2>{esc(name.upper())} 상세 결과</h2><pre>{esc(format_extension_tool_display(name, res))}</pre>",
+                    f"<h2>{esc(name.upper())} 상세 결과</h2><pre>{tool_anchored}</pre>",
+                    tool_lines,
                 ))
         pipeline_html = _render_pipeline_html_table(report)
         guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
@@ -3023,11 +3104,23 @@ def export_html_bundle(
         for idx in range(1, len(parts) + 1)
     ]
 
+    search_entries: list[dict[str, Any]] = []
+    for idx, (_label, _body, raw_lines) in enumerate(parts):
+        search_entries.extend(
+            extract_part_search_entries(part_paths[idx].name, raw_lines)
+        )
+    search_section = build_index_search_section(search_entries)
+
     index_links = "".join(
-        f"<a href='{esc(part_paths[idx].name)}'>{idx + 1}. {esc(label)}</a>"
-        for idx, (label, _content) in enumerate(parts)
+        f"<a href='{esc(urllib.parse.quote(part_paths[idx].name))}'>"
+        f"{idx + 1}. {esc(label)}</a>"
+        for idx, (label, _content, _lines) in enumerate(parts)
     )
-    index_body = f"{index_summary}<h2>분할 상세 목차 ({len(parts)}개 파트)</h2><div class='part-nav'>{index_links}</div>"
+    index_body = (
+        f"{index_summary}{search_section}"
+        f"<h2>분할 상세 목차 ({len(parts)}개 파트)</h2>"
+        f"<div class='part-nav'>{index_links}</div>"
+    )
     index_html = _html_shell(title, meta, index_body)
     index_bytes = index_html.encode("utf-8")
     if index_bytes.decode("utf-8") != index_html:
@@ -3035,12 +3128,17 @@ def export_html_bundle(
     write_atomic_bytes(target, index_bytes)
     written.append(target)
 
-    for idx, ((label, part_body), part_path) in enumerate(zip(parts, part_paths)):
-        nav_items = [f"<a href='{esc(target.name)}'>메인 요약으로</a>"]
+    for idx, ((label, part_body, _lines), part_path) in enumerate(zip(parts, part_paths)):
+        nav_items = [
+            f"<a href='{esc(urllib.parse.quote(target.name))}'>"
+            "메인 요약으로</a>"
+        ]
         if idx > 0:
-            nav_items.append(f"<a href='{esc(part_paths[idx - 1].name)}'>← 이전 파트</a>")
+            name = urllib.parse.quote(part_paths[idx - 1].name)
+            nav_items.append(f"<a href='{esc(name)}'>← 이전 파트</a>")
         if idx + 1 < len(part_paths):
-            nav_items.append(f"<a href='{esc(part_paths[idx + 1].name)}'>다음 파트 →</a>")
+            name = urllib.parse.quote(part_paths[idx + 1].name)
+            nav_items.append(f"<a href='{esc(name)}'>다음 파트 →</a>")
         part_html = _html_shell(f"{title} — {label}", meta, part_body, nav_html="".join(nav_items))
         part_bytes = part_html.encode("utf-8")
         if part_bytes.decode("utf-8") != part_html:

@@ -776,6 +776,101 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("SHA-256: abc", text)
         self.assertNotIn("SHA-512:", text)
 
+    def test_tool_displays_and_iocs_are_not_truncated(self) -> None:
+        import local_triage
+
+        capa_rules = {f"capa_rule_{i}": {} for i in range(65)}
+        capa_text = local_triage.format_extension_tool_display(
+            "capa", {"status": "ok", "output": {"rules": capa_rules}}
+        )
+        self.assertIn("capa_rule_64", capa_text)
+        self.assertNotIn("... 외", capa_text)
+
+        yara_hits = [f"yara_hit_{i}" for i in range(65)]
+        yara_text = local_triage.format_extension_tool_display(
+            "yara", {"status": "ok", "output": yara_hits}
+        )
+        self.assertIn("yara_hit_64", yara_text)
+
+        long_str = "https://example.com/" + ("x" * 200)
+        floss_decoded = [{"string": f"dec_{i}"} for i in range(40)] + [{"string": long_str}]
+        floss_text = local_triage.format_extension_tool_display(
+            "floss", {"status": "ok", "output": {"strings": {"decoded_strings": floss_decoded}}}
+        )
+        self.assertIn("dec_39", floss_text)
+        self.assertIn(long_str, floss_text)
+
+        iocs = local_triage.extract_unified_iocs({
+            "file": "a.exe",
+            "sha256": "deadbeef",
+            "interesting_strings": {
+                "url": [f"https://u{i}.example" for i in range(45)],
+                "ip": [f"10.0.0.{i}" for i in range(45)],
+                "email": [f"u{i}@example.com" for i in range(30)],
+            },
+            "tools": {
+                "capa": {"status": "ok", "output": {"rules": capa_rules}},
+                "yara": {"status": "ok", "output": yara_hits},
+                "floss": {"status": "ok", "output": {"strings": {"decoded_strings": floss_decoded}}},
+            },
+        })
+        self.assertEqual(len(iocs["urls"]), 45)
+        self.assertEqual(len(iocs["ips"]), 45)
+        self.assertEqual(len(iocs["emails"]), 30)
+        self.assertEqual(len(iocs["capa_rules"]), 65)
+        self.assertEqual(len(iocs["yara_matches"]), 65)
+        self.assertIn(long_str, iocs["floss_strings"])
+
+    def test_split_html_bundle_includes_global_search_and_line_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir) / "report.html"
+            report = {
+                "file": "big.exe",
+                "sha256": "abc123",
+                "tools": {
+                    "capa": {"status": "ok", "summary": "ok", "output": {"rules": {"needle_rule_xyz": {}}}},
+                },
+                "pipeline": {"duration_seconds": 1.0, "stages": []},
+            }
+            written = export_html_bundle(out, report, "AI summary", max_bytes=200)
+            self.assertGreater(len(written), 2)
+            index_html = out.read_text(encoding="utf-8")
+            self.assertIn("id='gSearch'", index_html)
+            self.assertIn("needle_rule_xyz", index_html)
+            part2_html = written[2].read_text(encoding="utf-8")
+            self.assertIn("id='line-", part2_html)
+
+    def test_hash_comparison_html_bundle_splits_and_indexes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir) / "cmp.html"
+            report = {
+                "kind": "file_integrity_comparison",
+                "root": "C:/sample",
+                "baseline_file": "base.json",
+                "algorithm": "SHA-256",
+                "comparison_mode": "full",
+                "scanned_count": 250,
+                "unchanged_count": 250,
+                "modified": [],
+                "added": [],
+                "removed": [],
+                "unchanged_files": [f"sub/item_{i:03d}.bin" for i in range(250)],
+                "reused_files": [],
+            }
+            written = export_html_bundle(
+                out, report, "", max_bytes=200, max_folder_items=100
+            )
+            self.assertGreater(len(written), 2)
+            index_html = out.read_text(encoding="utf-8")
+            self.assertIn("sub/item_249.bin", index_html)
+
+    def test_build_web_preview_creates_html_file(self) -> None:
+        from gui_result_viewer import build_web_preview
+
+        path = build_web_preview({"file": "x.exe", "sha256": "00"}, "summary")
+        self.assertTrue(path.is_file())
+        self.assertIn("x.exe", path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

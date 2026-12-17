@@ -10,6 +10,7 @@ from datetime import datetime
 import json
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -18,8 +19,17 @@ import tkinter as tk
 import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Callable
 
 from i18n import SUPPORTED_LANGUAGES, tr
+from gui_result_viewer import (
+    CHUNK_SIZE,
+    CHUNK_THRESHOLD,
+    build_web_preview,
+    find_text_matches,
+    focus_match,
+    open_in_browser,
+)
 from hash_integrity.render import comparison_status, format_comparison
 from local_triage import (
     ALL_PIPELINE_TOOLS,
@@ -169,6 +179,13 @@ class TriageApp:
 
         self._panel_widgets: list[tuple[tk.Widget, str]] = []
         self._text_widgets: list[tk.Text] = []
+        self._pending_tab_texts: dict[tk.Text, str | Callable[[], str]] = {}
+        self._text_gen: dict[tk.Text, int] = {}
+        self._text_contents: dict[tk.Text, str] = {}
+        self._generating_texts: set[tk.Text] = set()
+        self._loading_texts: set[tk.Text] = set()
+        self._search_matches: list[tuple[str, str]] = []
+        self._search_index: int = -1
         self._tab_frames: list[tk.Frame] = []
         self._buttons_by_parent: list[tuple[RoundedButton, str]] = []
         self._labels_fg: list[tuple[tk.Label, str, str]] = []
@@ -177,6 +194,7 @@ class TriageApp:
 
         self.root.bind("<F11>", lambda _e: self._toggle_fullscreen())
         self.root.bind("<Escape>", lambda _e: self._exit_fullscreen())
+        self.root.bind("<Control-f>", lambda _e: self._focus_result_search())
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.tool_readiness_var = tk.StringVar(value="")
@@ -690,21 +708,38 @@ class TriageApp:
 
         self.meta_labels: dict[str, tk.Label] = {}
         self.card_title_labels: dict[str, tk.Label] = {}
+        summary.columnconfigure(2, weight=1)
         fields = [
-            ("format", "card_fmt"),
-            ("packer", "card_packer"),
-            ("risk", "card_risk"),
-            ("sha256", "card_sha"),
+            ("format", "card_fmt", 0, 0, 1),
+            ("packer", "card_packer", 0, 1, 1),
+            ("risk", "card_risk", 0, 2, 1),
+            ("sha256", "card_sha", 1, 0, 4),
         ]
-        for idx, (key, title_key) in enumerate(fields):
+        for key, title_key, row, col, span in fields:
             box = tk.Frame(summary, bg=t["panel"])
-            box.pack(side="left", fill="x", expand=(key == "sha256"), padx=(0 if idx == 0 else 14, 0))
+            box.grid(
+                row=row,
+                column=col,
+                columnspan=span,
+                sticky="ew",
+                padx=(0 if col == 0 else 14, 0),
+                pady=(6, 0) if row > 0 else (0, 0),
+            )
             self._panel_widgets.append((box, "panel"))
             tlbl = tk.Label(box, text="", bg=t["panel"], fg=t["muted"], font=FONT_UI)
             tlbl.pack(anchor="w")
             self._labels_fg.append((tlbl, "panel", "muted"))
             self.card_title_labels[key] = tlbl
-            lbl = tk.Label(box, text="-", bg=t["panel"], fg=t["fg"], font=FONT_BOLD)
+            wrap = 780 if key == "sha256" else (440 if key == "risk" else 0)
+            lbl = tk.Label(
+                box,
+                text="-",
+                bg=t["panel"],
+                fg=t["fg"],
+                font=FONT_BOLD,
+                justify="left",
+                wraplength=wrap,
+            )
             lbl.pack(anchor="w")
             self._labels_fg.append((lbl, "panel", "fg"))
             self.meta_labels[key] = lbl
@@ -712,12 +747,63 @@ class TriageApp:
         self.btn_actions = RoundedButton(
             summary, "", self._show_actions_menu, width=74, height=28, parent_bg=t["panel"]
         )
-        self.btn_actions.pack(side="right", padx=(10, 0))
+        self.btn_actions.grid(row=0, column=3, sticky="e", padx=(10, 0))
         self._buttons_by_parent.append((self.btn_actions, "panel"))
 
-        # 5) 결과 뷰 (기존 탭 + 확장 도구 결과)
+        # 5) 결과 검색 바 + 뷰 (기존 탭 + 확장 도구 결과)
+        search_bar = tk.Frame(self.root, bg=t["panel"], padx=8, pady=4)
+        search_bar.pack(fill="x", padx=10, pady=(0, 4))
+        self._panel_widgets.append((search_bar, "panel"))
+        lbl_find = tk.Label(
+            search_bar, text="결과 검색:", bg=t["panel"], fg=t["muted"], font=FONT_UI
+        )
+        lbl_find.pack(side="left", padx=(0, 6))
+        self._labels_fg.append((lbl_find, "panel", "muted"))
+
+        self.result_search_var = tk.StringVar(value="")
+        self.ent_result_search = tk.Entry(
+            search_bar,
+            textvariable=self.result_search_var,
+            width=28,
+            bg=t["input"],
+            fg=t["fg"],
+            insertbackground=t["fg"],
+            relief="flat",
+            font=FONT_UI,
+        )
+        self.ent_result_search.pack(side="left", ipady=3, padx=(0, 6))
+        self.ent_result_search.bind("<Return>", lambda _e: self._run_tab_search(1))
+        self.ent_result_search.bind("<Shift-Return>", lambda _e: self._run_tab_search(-1))
+        self._entries.append(self.ent_result_search)
+
+        self.btn_search_prev = RoundedButton(
+            search_bar, "이전", lambda: self._run_tab_search(-1), width=54, height=24, parent_bg=t["panel"]
+        )
+        self.btn_search_prev.pack(side="left", padx=(0, 4))
+        self._buttons_by_parent.append((self.btn_search_prev, "panel"))
+
+        self.btn_search_next = RoundedButton(
+            search_bar, "다음", lambda: self._run_tab_search(1), width=54, height=24, parent_bg=t["panel"]
+        )
+        self.btn_search_next.pack(side="left", padx=(0, 8))
+        self._buttons_by_parent.append((self.btn_search_next, "panel"))
+
+        self.search_count_var = tk.StringVar(value="")
+        lbl_scnt = tk.Label(
+            search_bar, textvariable=self.search_count_var, bg=t["panel"], fg=t["muted"], font=FONT_UI
+        )
+        lbl_scnt.pack(side="left")
+        self._labels_fg.append((lbl_scnt, "panel", "muted"))
+
+        self.btn_web_view = RoundedButton(
+            search_bar, "웹으로 보기", self.open_web_preview, width=88, height=24, parent_bg=t["panel"]
+        )
+        self.btn_web_view.pack(side="right")
+        self._buttons_by_parent.append((self.btn_web_view, "panel"))
+
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_result_tab_changed())
 
         self.txt_ai = self._make_text_tab(self.notebook, "tab_ai", FONT_UI)
         self.txt_static = self._make_text_tab(self.notebook, "tab_static", FONT_MONO)
@@ -727,6 +813,7 @@ class TriageApp:
         self._tab_frames.append(self.tool_results_frame)
         self.tool_results_notebook = ttk.Notebook(self.tool_results_frame)
         self.tool_results_notebook.pack(fill="both", expand=True)
+        self.tool_results_notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_result_tab_changed())
         self.tool_result_texts: dict[str, tk.Text] = {}
         self.tool_result_frames: dict[str, tk.Frame] = {}
         for name in ("capa", "floss", "yara"):
@@ -931,10 +1018,180 @@ class TriageApp:
             self._persist_settings()
 
     def _set_text(self, widget: tk.Text, content: str) -> None:
+        if hasattr(self, "_pending_tab_texts"):
+            self._pending_tab_texts.pop(widget, None)
+        if hasattr(self, "_text_contents"):
+            self._text_contents[widget] = content
+        if hasattr(self, "_generating_texts"):
+            self._generating_texts.discard(widget)
+        if hasattr(self, "_loading_texts"):
+            self._loading_texts.discard(widget)
+        gen_map = getattr(self, "_text_gen", None)
+        gen = (gen_map.get(widget, 0) + 1) if gen_map is not None else 1
+        if gen_map is not None:
+            gen_map[widget] = gen
+
         widget.configure(state="normal")
         widget.delete("1.0", "end")
-        widget.insert("1.0", content)
+        if len(content) <= CHUNK_THRESHOLD:
+            widget.insert("1.0", content)
+            widget.configure(state="disabled")
+            return
+        self._loading_texts.add(widget)
+        widget.insert("1.0", content[:CHUNK_SIZE])
         widget.configure(state="disabled")
+        self.root.after(
+            10,
+            lambda w=widget, txt=content, pos=CHUNK_SIZE, g=gen: self._append_text_chunk(w, txt, pos, g),
+        )
+
+    def _append_text_chunk(self, widget: tk.Text, content: str, pos: int, gen: int) -> None:
+        if self._text_gen.get(widget) != gen:
+            return
+        end = min(pos + CHUNK_SIZE, len(content))
+        widget.configure(state="normal")
+        widget.insert("end", content[pos:end])
+        widget.configure(state="disabled")
+        if end < len(content):
+            self.root.after(
+                10,
+                lambda w=widget, txt=content, p=end, g=gen: self._append_text_chunk(w, txt, p, g),
+            )
+        else:
+            self._loading_texts.discard(widget)
+
+    def _set_lazy_text(self, widget: tk.Text, content: str) -> None:
+        if self._active_text_widget() is widget:
+            self._set_text(widget, content)
+            return
+        self._pending_tab_texts[widget] = content
+        self._text_contents[widget] = content
+        self._generating_texts.discard(widget)
+        self._loading_texts.discard(widget)
+        self._text_gen[widget] = self._text_gen.get(widget, 0) + 1
+
+    def _set_lazy_generated(
+        self, widget: tk.Text, factory: Callable[[], str]
+    ) -> None:
+        self._set_text(widget, "")
+        self._pending_tab_texts[widget] = factory
+        if self._active_text_widget() is widget:
+            self._load_pending_text(widget)
+
+    def _load_pending_text(self, widget: tk.Text) -> None:
+        content = self._pending_tab_texts.pop(widget)
+        if isinstance(content, str):
+            self._set_text(widget, content)
+            return
+        self._set_text(widget, "[결과 생성 중...]")
+        generation = self._text_gen[widget]
+        self._generating_texts.add(widget)
+        result: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
+
+        def produce() -> None:
+            try:
+                result.put((content(), None))
+            except Exception as exc:
+                result.put((None, exc))
+
+        def collect() -> None:
+            if self._text_gen.get(widget) != generation:
+                return
+            try:
+                text, error = result.get_nowait()
+            except queue.Empty:
+                self.root.after(25, collect)
+                return
+            if error is not None:
+                _LOG.error("Result rendering failed: %s", error)
+                self._set_text(widget, f"[결과 생성 오류: {error}]")
+                messagebox.showerror("결과 표시 오류", str(error))
+                return
+            assert text is not None
+            self._set_text(widget, text)
+
+        threading.Thread(target=produce, daemon=True).start()
+        self.root.after(25, collect)
+
+    def _get_tab_text(self, widget: tk.Text) -> str:
+        if widget in self._text_contents:
+            return self._text_contents[widget].strip()
+        pending = getattr(self, "_pending_tab_texts", {})
+        if widget in pending and isinstance(pending[widget], str):
+            return pending[widget].strip()
+        return widget.get("1.0", "end").strip()
+
+    def _active_text_widget(self) -> tk.Text | None:
+        if not hasattr(self, "notebook"):
+            return None
+        sel = self.notebook.select()
+        if not sel:
+            return None
+        if sel == str(self.tool_results_frame):
+            sub = self.tool_results_notebook.select()
+            for w in self.tool_result_texts.values():
+                if str(w.master) == sub:
+                    return w
+            return None
+        for w in (
+            self.txt_ai,
+            self.txt_static,
+            self.txt_rea,
+            self.txt_folder,
+            self.txt_pc,
+            self.txt_json,
+        ):
+            if str(w.master) == sel:
+                return w
+        return None
+
+    def _on_result_tab_changed(self) -> None:
+        widget = self._active_text_widget()
+        if widget is not None and widget in self._pending_tab_texts:
+            self._load_pending_text(widget)
+        self._search_matches = []
+        self._search_index = -1
+        if hasattr(self, "search_count_var"):
+            self.search_count_var.set("")
+
+    def _focus_result_search(self) -> None:
+        if hasattr(self, "ent_result_search"):
+            self.ent_result_search.focus_set()
+            self.ent_result_search.select_range(0, "end")
+
+    def _run_tab_search(self, step: int = 1) -> None:
+        widget = self._active_text_widget()
+        if widget is None:
+            return
+        if widget in self._pending_tab_texts:
+            self._load_pending_text(widget)
+        if widget in self._generating_texts or widget in self._loading_texts:
+            self.search_count_var.set("결과 생성 중")
+            return
+        query = self.result_search_var.get()
+        matches = find_text_matches(widget, query)
+        self._search_matches = matches
+        if not matches:
+            self._search_index = -1
+            self.search_count_var.set("0건" if query.strip() else "")
+            return
+        next_idx = 0 if self._search_index < 0 else (self._search_index + step)
+        self._search_index = focus_match(widget, matches, next_idx)
+        self.search_count_var.set(f"{self._search_index + 1}/{len(matches)}")
+
+    def open_web_preview(self) -> None:
+        if not self._last_report:
+            messagebox.showinfo("안내", "웹으로 볼 분석 결과가 없습니다.")
+            return
+        try:
+            out = build_web_preview(
+                self._last_report, self._last_ai_text, lang=self.lang
+            )
+            open_in_browser(out)
+            self.status_var.set(f"웹 뷰어 열기 완료: {out.name}")
+        except OSError as exc:
+            _LOG.error("Web preview failed: %s", exc)
+            messagebox.showerror("웹 보기 오류", f"웹 보고서를 생성하지 못했습니다:\n{exc}")
 
     def _set_static_analysis_limit(self) -> None:
         value = simpledialog.askinteger(
@@ -1975,14 +2232,17 @@ class TriageApp:
                 lines.append(f"미검사: {error['path']} — {error['error']}")
 
         self._last_folder_text = "\n".join(lines)
-        self._set_text(
+        self._set_lazy_text(
             self.txt_ai,
             self._compose_ai_tab_text(
                 audit, None, ai_summary or "[LLM 미연결 — 폴더 점검 표만 생성되었습니다.]"
             ),
         )
         self._set_text(self.txt_folder, self._last_folder_text)
-        self._set_text(self.txt_json, json.dumps(audit, ensure_ascii=False, indent=2))
+        self._set_lazy_generated(
+            self.txt_json,
+            lambda: json.dumps(audit, ensure_ascii=False, indent=2),
+        )
         self.notebook.select(self.txt_folder.master)
         self.status_var.set(
             f"폴더 점검 {'미완료' if audit.get('incomplete') else '완료'}: "
@@ -2896,24 +3156,43 @@ class TriageApp:
         self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
         _LOG.info("File analyzed: %s (severity=%s, trusted=%s)", report.get("file"), sev, trusted)
 
-        self._set_text(self.txt_ai, self._compose_ai_tab_text(report, rea_data, ai_text))
-        self._set_text(
-            self.txt_static,
-            self._format_static_detail(report) if overall["decepticon_ran"] else "[Decepticon 정적 분석 건너뜀]",
+        self._set_lazy_generated(
+            self.txt_ai,
+            lambda: self._compose_ai_tab_text(report, rea_data, ai_text),
         )
-        self._set_text(self.txt_rea, json.dumps(rea_data, ensure_ascii=False, indent=2))
-        for name, tool_result in report.get("tools", {}).items():
-            if name in self.tool_result_texts:
-                self._set_text(
-                    self.tool_result_texts[name],
-                    format_extension_tool_display(name, tool_result),
-                )
+        self._set_lazy_generated(
+            self.txt_static,
+            lambda: (
+                self._format_static_detail(report)
+                if overall["decepticon_ran"]
+                else "[Decepticon 정적 분석 건너뜀]"
+            ),
+        )
+        self._set_lazy_generated(
+            self.txt_rea,
+            lambda: json.dumps(rea_data, ensure_ascii=False, indent=2),
+        )
+        tools = report.get("tools", {})
+        for name in ("capa", "floss", "yara"):
+            tool_result = tools.get(name)
+            if tool_result is None:
+                self._set_text(self.tool_result_texts[name], "")
+                continue
+            self._set_lazy_generated(
+                self.tool_result_texts[name],
+                lambda n=name, result=tool_result: (
+                    format_extension_tool_display(n, result)
+                ),
+            )
         pipeline = report.get("pipeline", {})
         self._set_text(
             self.tool_result_texts["pipeline"],
             json.dumps(pipeline, ensure_ascii=False, indent=2),
         )
-        self._set_text(self.txt_json, json.dumps(report, ensure_ascii=False, indent=2))
+        self._set_lazy_generated(
+            self.txt_json,
+            lambda: json.dumps(report, ensure_ascii=False, indent=2),
+        )
 
         stages = pipeline.get("stages", [])
         successful = sum(stage.get("status") == "ok" for stage in stages)
@@ -3058,7 +3337,7 @@ class TriageApp:
                     "file_integrity_comparison",
                     "file_integrity_external_hash",
                 }:
-                    text = f"{self.txt_folder.get('1.0', 'end').strip()}\n"
+                    text = f"{self._get_tab_text(self.txt_folder)}\n"
                 elif "items" in self._last_report:
                     guidance = build_actionable_guidance(
                         self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
@@ -3066,7 +3345,7 @@ class TriageApp:
                     text = (
                         f"{guidance}\n\n"
                         f"[AI 요약]\n{self._last_ai_text}\n\n"
-                        f"{self.txt_folder.get('1.0', 'end').strip()}\n"
+                        f"{self._get_tab_text(self.txt_folder)}\n"
                     )
                 elif self._last_report.get("kind") == "local_pc_audit":
                     guidance = build_actionable_guidance(
@@ -3075,7 +3354,7 @@ class TriageApp:
                     text = (
                         f"{guidance}\n\n"
                         f"[AI 요약]\n{self._last_ai_text}\n\n"
-                        f"{self.txt_pc.get('1.0', 'end').strip()}\n"
+                        f"{self._get_tab_text(self.txt_pc)}\n"
                     )
                 else:
                     guidance = build_actionable_guidance(
@@ -3092,7 +3371,8 @@ class TriageApp:
                         f"{guidance}\n\n"
                         f"[AI 요약]\n{self._last_ai_text}\n\n"
                         f"[정적 상세]\n{static_part}\n\n"
-                        f"[REA 정밀 검사]\n{self.txt_rea.get('1.0', 'end').strip()}\n"
+                        "[REA 정밀 검사]\n"
+                        f"{json.dumps(self._last_rea_data, ensure_ascii=False, indent=2)}\n"
                     )
                     if self._last_report.get("tools"):
                         text += "\n[도구별 결과]\n"
@@ -3163,6 +3443,12 @@ class TriageApp:
         self._last_report = None
         self._last_ai_text = ""
         self._last_folder_text = ""
+        if hasattr(self, "_pending_tab_texts"):
+            self._pending_tab_texts.clear()
+        self._search_matches = []
+        self._search_index = -1
+        if hasattr(self, "search_count_var"):
+            self.search_count_var.set("")
         for lbl in self.meta_labels.values():
             lbl.configure(text="-", fg=self.colors["fg"])
         self._set_text(self.txt_ai, "")

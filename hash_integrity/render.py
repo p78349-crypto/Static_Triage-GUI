@@ -105,13 +105,9 @@ def format_comparison(report: dict[str, Any]) -> str:
 def _append_paths(
     lines: list[str], root: str, paths: list[str], marker: str
 ) -> None:
-    for path in paths[:100]:
+    for path in paths:
         name = Path(root).name if path == "." else path
         lines.append(f"  {marker} {name}")
-    if len(paths) > 100:
-        lines.append(
-            f"  ... 외 {len(paths) - 100}개 (JSON 보고서에 전체 기록)"
-        )
 
 
 def comparison_status(report: dict[str, Any]) -> str:
