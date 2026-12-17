@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -335,6 +336,30 @@ def _tool_version(executable: Path) -> tuple[str, str]:
     return version, ""
 
 
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a subprocess and any child processes it spawned."""
+    if os.name == "nt" and proc.poll() is None:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _run_subprocess_cancellable(
     args: list[str],
     *,
@@ -386,18 +411,22 @@ def _run_subprocess_cancellable(
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
-        if cancel_event.is_set() or remaining <= 0:
-            reason = "cancelled" if cancel_event.is_set() else "timeout"
-            try:
-                proc.terminate()
-            except OSError:
-                if proc.poll() is None:
-                    raise
+        if (cancel_event is not None and cancel_event.is_set()) or remaining <= 0:
+            reason = "cancelled" if (cancel_event is not None and cancel_event.is_set()) else "timeout"
+            _terminate_process_tree(proc)
             try:
                 proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
             return None, "", "", reason
         try:
             stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
@@ -592,6 +621,120 @@ def run_extension_tools(
     return {"file": str(target), "tools": results}
 
 
+_PE_OVERLAY_EXTRACT_THRESHOLD_BYTES = 16 * 1024 * 1024
+_PE_CORE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _extract_pe_core_with_overlay(
+    target: Path,
+    file_size: int,
+    temp_dir: Path,
+) -> tuple[Path, dict[str, int]] | None:
+    """For large PE files with an overlay (e.g. installers), extract the PE core up to section end."""
+    if file_size <= _PE_OVERLAY_EXTRACT_THRESHOLD_BYTES or not target.is_file():
+        return None
+    try:
+        with target.open("rb") as handle:
+            dos = handle.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_off = struct.unpack_from("<I", dos, 60)[0]
+            if pe_off + 24 > file_size:
+                return None
+            handle.seek(pe_off)
+            pe_hdr = handle.read(24)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+                return None
+            nsec = struct.unpack_from("<H", pe_hdr, 6)[0]
+            opt_size = struct.unpack_from("<H", pe_hdr, 20)[0]
+            if nsec == 0 or opt_size < 96:
+                return None
+            opt_header = handle.read(opt_size)
+            if len(opt_header) < opt_size:
+                return None
+            magic = struct.unpack_from("<H", opt_header, 0)[0]
+            if magic not in (0x10B, 0x20B):
+                return None
+            sec_table = handle.read(nsec * 40)
+            if len(sec_table) < nsec * 40:
+                return None
+            pe_end = pe_off + 24 + opt_size + nsec * 40
+            for idx in range(nsec):
+                _vsize, _vaddr, rsize, roff = struct.unpack_from("<IIII", sec_table, idx * 40 + 8)
+                if rsize > 0 and roff > 0:
+                    pe_end = max(pe_end, roff + rsize)
+            if pe_end <= 0 or pe_end >= file_size or pe_end > _PE_CORE_MAX_BYTES:
+                return None
+
+            handle.seek(0)
+            core_bytes = bytearray(handle.read(pe_end))
+    except OSError:
+        return None
+
+    if len(core_bytes) != pe_end:
+        return None
+
+    # Clear Security DataDirectory entry (index 4) if it points into the stripped overlay.
+    dd_rel = 112 if magic == 0x20B else 96
+    if opt_size >= dd_rel + 40:
+        cert_dd_off = pe_off + 24 + dd_rel + 4 * 8
+        cert_off, cert_size = struct.unpack_from("<II", core_bytes, cert_dd_off)
+        if cert_off >= pe_end or (cert_off > 0 and cert_off + cert_size > pe_end):
+            struct.pack_into("<II", core_bytes, cert_dd_off, 0, 0)
+
+    core_path = temp_dir / f"{target.stem}_pe_core{target.suffix}"
+    core_path.write_bytes(core_bytes)
+    return core_path, {
+        "original_size_bytes": file_size,
+        "pe_core_size_bytes": pe_end,
+        "overlay_size_bytes": file_size - pe_end,
+    }
+
+
+def _inspect_windows_authenticode(target: Path) -> dict[str, Any] | None:
+    """Query Windows Authenticode signature for PE files when REA cannot parse large overlays."""
+    if os.name != "nt" or not target.is_file():
+        return None
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:TRIAGE_AUTH_TARGET; "
+        "$cert = $sig.SignerCertificate; "
+        "[PSCustomObject]@{"
+        "Status = [string]$sig.Status; "
+        "StatusMessage = [string]$sig.StatusMessage; "
+        "Subject = if ($cert) { [string]$cert.Subject } else { '' }; "
+        "Issuer = if ($cert) { [string]$cert.Issuer } else { '' }; "
+        "Thumbprint = if ($cert) { [string]$cert.Thumbprint } else { '' }; "
+        "NotBefore = if ($cert) { $cert.NotBefore.ToString('o') } else { '' }; "
+        "NotAfter = if ($cert) { $cert.NotAfter.ToString('o') } else { '' }"
+        "} | ConvertTo-Json -Compress"
+    )
+    env = dict(os.environ)
+    env["TRIAGE_AUTH_TARGET"] = str(target)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("Status") != "Valid":
+        return None
+    return data
+
+
 def run_selected_pipeline(
     target: Path,
     enabled_tools: list[str] | tuple[str, ...],
@@ -637,6 +780,7 @@ def run_selected_pipeline(
     )
 
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    pe_core_ctx: tempfile.TemporaryDirectory[str] | None = None
     work_target = target
     analysis_mode = "read_only_direct"
     if should_copy:
@@ -659,6 +803,22 @@ def run_selected_pipeline(
             work_target = copied
             analysis_mode = "safe_copy"
 
+    pe_core_path: Path | None = None
+    pe_overlay_info: dict[str, int] | None = None
+    if not (cancel_event is not None and cancel_event.is_set()):
+        pe_core_ctx = tempfile.TemporaryDirectory(prefix="triage-pe-core-")
+        extracted = _extract_pe_core_with_overlay(
+            work_target, file_size, Path(pe_core_ctx.name)
+        )
+        if extracted is not None:
+            pe_core_path, pe_overlay_info = extracted
+        else:
+            pe_core_ctx.cleanup()
+            pe_core_ctx = None
+
+    pe_target = pe_core_path if pe_core_path is not None else work_target
+    pe_size = pe_overlay_info["pe_core_size_bytes"] if pe_overlay_info is not None else file_size
+
     report: dict[str, Any] = {
         "file": str(target),
         "size_bytes": file_size,
@@ -669,6 +829,8 @@ def run_selected_pipeline(
         "sha512": file_sha512,
         "analysis_mode": analysis_mode,
     }
+    if pe_overlay_info is not None:
+        report["pe_overlay"] = pe_overlay_info
     rea_data: dict[str, Any] = {"available": False, "status": "skipped", "reason": "Skipped (disabled in Control Panel)"}
     tools: dict[str, Any] = {}
 
@@ -688,7 +850,7 @@ def run_selected_pipeline(
                 "duration_seconds": 0.0,
                 "summary": "Cancelled by user.",
             })
-        elif file_size > analysis_limit:
+        elif pe_size > analysis_limit:
             stages.append({
                 "name": "decepticon",
                 "status": "limited",
@@ -701,10 +863,10 @@ def run_selected_pipeline(
                 progress_callback("decepticon", active_step, total_active)
             stage_started = time.perf_counter()
             report = analyze_file(
-                work_target,
+                pe_target,
                 cancel_event=cancel_event,
-                hash_result=(file_sha256, file_size, file_mtime_ns),
-                hash_results=(file_sha256, file_sha512, file_size, file_mtime_ns),
+                hash_result=(file_sha256, pe_size, file_mtime_ns),
+                hash_results=(file_sha256, file_sha512, pe_size, file_mtime_ns),
                 max_analysis_bytes=analysis_limit,
             )
             report["file"] = str(target)
@@ -715,6 +877,8 @@ def run_selected_pipeline(
             report["sha256"] = file_sha256
             report["sha512"] = file_sha512
             report["analysis_mode"] = analysis_mode
+            if pe_overlay_info is not None:
+                report["pe_overlay"] = pe_overlay_info
             stages.append({
                 "name": "decepticon",
                 "status": "ok",
@@ -744,9 +908,33 @@ def run_selected_pipeline(
                 progress_callback("rea", active_step, total_active)
             stage_started = time.perf_counter()
             if cancel_event is None:
-                rea_data = run_rea_inspection(work_target)
+                rea_data = run_rea_inspection(pe_target)
             else:
-                rea_data = run_rea_inspection(work_target, cancel_event=cancel_event)
+                rea_data = run_rea_inspection(pe_target, cancel_event=cancel_event)
+            if rea_data.get("available") and not rea_data.get("cancelled"):
+                checks = rea_data.setdefault("checks", {})
+                if pe_core_path is not None and work_target.suffix.lower() in {
+                    ".exe", ".dll", ".pyd", ".sys", ".ocx", ".scr", ".cpl"
+                }:
+                    orig_cert = _run_rea_cmd(
+                        "inspect-pe-certificates", work_target, cancel_event=cancel_event
+                    )
+                    if orig_cert is not None:
+                        checks["inspect-pe-certificates"] = orig_cert
+                cert_check = checks.get("inspect-pe-certificates")
+                has_cert = isinstance(cert_check, dict) and bool(
+                    cert_check.get("certificates") or cert_check.get("has_certificate_table")
+                )
+                if not has_cert and work_target.suffix.lower() in {
+                    ".exe", ".dll", ".pyd", ".sys", ".ocx", ".scr", ".cpl"
+                }:
+                    auth_info = _inspect_windows_authenticode(work_target)
+                    if auth_info is not None:
+                        checks["inspect-pe-certificates"] = {
+                            "has_certificate_table": True,
+                            "authenticode_verified": True,
+                            "certificates": [auth_info],
+                        }
             if rea_data.get("cancelled"):
                 rea_status = "cancelled"
             elif rea_data.get("available"):
@@ -769,15 +957,31 @@ def run_selected_pipeline(
                 if progress_callback:
                     progress_callback(name, active_step, total_active)
 
-            ext_res = run_extension_tools(
-                work_target,
-                ext_enabled,
-                executable_paths,
-                yara_rules_path,
-                progress_callback=_report_ext,
-                cancel_event=cancel_event,
-            )
-            ext_tools = ext_res["tools"]
+            pe_ext = [name for name in ("capa", "floss") if name in ext_enabled]
+            orig_ext = [name for name in ("yara",) if name in ext_enabled]
+            ext_tools: dict[str, Any] = {}
+            if pe_ext:
+                ext_tools.update(
+                    run_extension_tools(
+                        pe_target,
+                        pe_ext,
+                        executable_paths,
+                        yara_rules_path,
+                        progress_callback=_report_ext,
+                        cancel_event=cancel_event,
+                    )["tools"]
+                )
+            if orig_ext:
+                ext_tools.update(
+                    run_extension_tools(
+                        work_target,
+                        orig_ext,
+                        executable_paths,
+                        yara_rules_path,
+                        progress_callback=_report_ext,
+                        cancel_event=cancel_event,
+                    )["tools"]
+                )
         else:
             ext_tools = {}
 
@@ -800,6 +1004,8 @@ def run_selected_pipeline(
                 "summary": tool_result.get("summary", ""),
             })
     finally:
+        if pe_core_ctx is not None:
+            pe_core_ctx.cleanup()
         if temp_ctx is not None:
             temp_ctx.cleanup()
 

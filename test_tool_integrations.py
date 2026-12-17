@@ -430,6 +430,49 @@ class ExtensionToolTests(unittest.TestCase):
         self.assertEqual(stages["decepticon"]["status"], "cancelled")
         self.assertEqual(stages["yara"]["status"], "cancelled")
 
+    def test_extract_pe_core_with_overlay_strips_large_overlay_and_clears_cert_dd(self) -> None:
+        import struct
+        import local_triage
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sample = root / "installer.exe"
+            pe_off = 0x80
+            opt_size = 240  # PE32+
+            sec_off = pe_off + 24 + opt_size
+            pe_end = sec_off + 40 + 512
+            buf = bytearray(pe_end)
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 60, pe_off)
+            buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+            struct.pack_into("<H", buf, pe_off + 6, 1)
+            struct.pack_into("<H", buf, pe_off + 20, opt_size)
+            struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+            # Security DataDirectory (index 4) pointing into overlay
+            cert_dd_off = pe_off + 24 + 112 + 4 * 8
+            struct.pack_into("<II", buf, cert_dd_off, pe_end + 100, 4096)
+            # One section ending at pe_end
+            buf[sec_off : sec_off + 5] = b".text"
+            struct.pack_into("<IIII", buf, sec_off + 8, 512, 0x1000, 512, sec_off + 40)
+            # Write synthetic >16 MiB file
+            overlay_size = 17 * 1024 * 1024
+            with sample.open("wb") as handle:
+                handle.write(buf)
+                handle.write(b"\x00" * overlay_size)
+
+            out_dir = root / "out"
+            out_dir.mkdir()
+            extracted = local_triage._extract_pe_core_with_overlay(
+                sample, pe_end + overlay_size, out_dir
+            )
+            self.assertIsNotNone(extracted)
+            core_path, info = extracted  # type: ignore[misc]
+            self.assertEqual(info["pe_core_size_bytes"], pe_end)
+            self.assertEqual(info["overlay_size_bytes"], overlay_size)
+            core_bytes = core_path.read_bytes()
+            self.assertEqual(len(core_bytes), pe_end)
+            self.assertEqual(struct.unpack_from("<II", core_bytes, cert_dd_off), (0, 0))
+
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {
             "file": "sample.exe",
