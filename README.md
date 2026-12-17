@@ -7,6 +7,7 @@ A lightweight pure **Python 3.12 + Tkinter** security inspection GUI that **unif
 Requires **zero third-party Python packages** or Docker, works offline on low-spec PCs, and discovers the 5 tool folders automatically.
 
 
+![Static_Triage-GUI](./assets/screenshot.png)
 ![Static_Triage-GUI Control Panel](./assets/screenshot_control_panel.png)
 
 ## Key Features
