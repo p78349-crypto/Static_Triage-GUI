@@ -3246,6 +3246,12 @@ class TriageApp:
         for note in risk_exp["context_notes"]:
             lines.append(f"- {note}")
         lines.append("\n" + build_developer_release_checklist(report, rea_data)["formatted_text"])
+        if "model_inspection" in report:
+            mi = report["model_inspection"]
+            lines.append(f"\n=== AI 모델 파일 정적 점검 ({mi.get('format', '-')}) ===")
+            lines.append(f"- 위험 수준: {mi.get('risk_level', '-')} | 안전 로딩 여부: {mi.get('safe_to_load')}")
+            for item in mi.get("findings") or []:
+                lines.append(f"- {item}")
 
         lines.append("\n=== 위험 API / 심볼 탐지 ===")
         for key in ("command_exec", "dynamic_code", "network", "crypto", "anti_debug", "dangerous_c"):

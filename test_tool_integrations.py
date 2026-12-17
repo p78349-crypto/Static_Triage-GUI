@@ -588,6 +588,41 @@ class ExtensionToolTests(unittest.TestCase):
         self.assertIn("개발자 배포 전 보안·오탐 자가 점검", out)
         self.assertNotIn('"binary": {', out)
 
+    def test_inspect_ai_model_file_detects_pickle_rce_and_validates_safetensors_gguf(self) -> None:
+        import struct
+        import zipfile
+        import local_triage
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            # 1) Valid safetensors header
+            st_path = root / "model.safetensors"
+            header_bytes = json.dumps({"__metadata__": {"format": "pt"}, "w": {"dtype": "F16", "shape": [2, 2], "data_offsets": [0, 8]}}).encode("utf-8")
+            st_path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + b"\x00" * 8)
+            st_res = local_triage.inspect_ai_model_file(st_path)
+            self.assertEqual(st_res["format"], "safetensors")
+            self.assertTrue(st_res["safe_to_load"])
+            self.assertEqual(st_res["risk_level"], "low")
+
+            # 2) Valid GGUF header
+            gguf_path = root / "model.gguf"
+            gguf_path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 10, 5) + b"\x00" * 32)
+            gguf_res = local_triage.inspect_ai_model_file(gguf_path)
+            self.assertEqual(gguf_res["format"], "gguf")
+            self.assertTrue(gguf_res["safe_to_load"])
+
+            # 3) Malicious PyTorch zip containing os.system pickle opcode (never executed)
+            pt_path = root / "evil.pt"
+            malicious_pkl = b"\x80\x02cos\nsystem\nq\x00X\x04\x00\x00\x00calcq\x01\x85q\x02Rq\x03."
+            with zipfile.ZipFile(pt_path, "w") as zf:
+                zf.writestr("archive/data.pkl", malicious_pkl)
+            pt_res = local_triage.inspect_ai_model_file(pt_path)
+            self.assertEqual(pt_res["format"], "pytorch_zip_pickle")
+            self.assertFalse(pt_res["safe_to_load"])
+            self.assertEqual(pt_res["risk_level"], "high")
+            self.assertTrue(any(d["target"] == "os.system" for d in pt_res["dangerous_opcodes"]))
+
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {
             "file": "sample.exe",

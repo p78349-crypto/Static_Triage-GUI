@@ -14,6 +14,7 @@ import html
 import importlib.util
 import json
 import os
+import pickletools
 import re
 import shutil
 import struct
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
@@ -632,6 +634,233 @@ def run_extension_tools(
 
 _PE_OVERLAY_EXTRACT_THRESHOLD_BYTES = 16 * 1024 * 1024
 _PE_CORE_MAX_BYTES = 64 * 1024 * 1024
+MODEL_EXTENSIONS = {
+    ".gguf",
+    ".safetensors",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".pkl",
+    ".joblib",
+    ".onnx",
+}
+_DANGEROUS_PICKLE_MODULES = {
+    "os",
+    "posix",
+    "nt",
+    "subprocess",
+    "pty",
+    "commands",
+    "webbrowser",
+    "socket",
+    "marshal",
+    "ctypes",
+    "importlib",
+}
+_DANGEROUS_PICKLE_NAMES = {
+    "system",
+    "popen",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "Popen",
+    "run",
+    "call",
+    "check_output",
+    "CodeType",
+}
+
+
+def _scan_pickle_bytes_static(data: bytes, source_name: str) -> list[dict[str, Any]]:
+    """Inspect pickle opcodes without deserializing or executing any objects."""
+    dangerous: list[dict[str, Any]] = []
+    stack: list[str] = []
+    try:
+        for opcode, arg, pos in pickletools.genops(data):
+            name = opcode.name
+            if name in {"SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "STRING", "BINSTRING"}:
+                stack.append(str(arg or ""))
+                if len(stack) > 8:
+                    stack.pop(0)
+            elif name == "GLOBAL":
+                text = str(arg or "")
+                mod, _, sym = text.partition(" ")
+                if not sym:
+                    mod, _, sym = text.partition("\n")
+                if mod in _DANGEROUS_PICKLE_MODULES or sym in _DANGEROUS_PICKLE_NAMES or (
+                    mod == "builtins" and sym in {"eval", "exec", "compile", "__import__", "open"}
+                ):
+                    dangerous.append(
+                        {"source": source_name, "pos": pos, "opcode": name, "target": f"{mod}.{sym}"}
+                    )
+            elif name == "STACK_GLOBAL":
+                sym = stack[-1] if len(stack) >= 1 else ""
+                mod = stack[-2] if len(stack) >= 2 else ""
+                if mod in _DANGEROUS_PICKLE_MODULES or sym in _DANGEROUS_PICKLE_NAMES or (
+                    mod == "builtins" and sym in {"eval", "exec", "compile", "__import__", "open"}
+                ):
+                    dangerous.append(
+                        {"source": source_name, "pos": pos, "opcode": name, "target": f"{mod}.{sym}"}
+                    )
+            elif name in {"INST", "OBJ"} and arg:
+                text = str(arg)
+                mod = text.split()[0] if text.split() else ""
+                if mod in _DANGEROUS_PICKLE_MODULES:
+                    dangerous.append(
+                        {"source": source_name, "pos": pos, "opcode": name, "target": text}
+                    )
+    except Exception:
+        # Truncated or non-standard trailing bytes after pickle stream are ignored safely.
+        pass
+    return dangerous
+
+
+def inspect_ai_model_file(target: Path) -> dict[str, Any]:
+    """Safely inspect AI model files (.gguf/.safetensors/.pt/.pkl/.onnx) without loading/deserializing."""
+    ext = target.suffix.lower()
+    size = target.stat().st_size
+    res: dict[str, Any] = {
+        "format": ext.lstrip(".") or "unknown",
+        "size_bytes": size,
+        "safe_to_load": None,
+        "risk_level": "low",
+        "findings": [],
+        "dangerous_opcodes": [],
+        "metadata": {},
+    }
+
+    if ext == ".safetensors":
+        res["format"] = "safetensors"
+        try:
+            with target.open("rb") as f:
+                hdr_len_raw = f.read(8)
+                if len(hdr_len_raw) < 8:
+                    res["risk_level"] = "medium"
+                    res["findings"].append("Safetensors 헤더가 8바이트 미만으로 손상되었습니다.")
+                    return res
+                hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+                if hdr_len > 100 * 1024 * 1024 or 8 + hdr_len > size:
+                    res["risk_level"] = "high"
+                    res["safe_to_load"] = False
+                    res["findings"].append(f"비정상적인 Safetensors 헤더 길이({hdr_len:,} bytes) — DoS/손상 위험.")
+                    return res
+                header = json.loads(f.read(hdr_len).decode("utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            res["risk_level"] = "medium"
+            res["findings"].append(f"Safetensors 헤더 파싱 실패: {exc}")
+            return res
+        meta = header.get("__metadata__") if isinstance(header, dict) else {}
+        tensor_count = sum(1 for k in header if k != "__metadata__") if isinstance(header, dict) else 0
+        res["safe_to_load"] = True
+        res["metadata"] = {
+            "header_bytes": hdr_len,
+            "tensor_count": tensor_count,
+            "metadata_keys": sorted(meta.keys())[:20] if isinstance(meta, dict) else [],
+        }
+        res["findings"].append(f"Safetensors 안전 포맷 확인(코드 역직렬화 없음): 텐서 {tensor_count}개.")
+        return res
+
+    if ext == ".gguf":
+        res["format"] = "gguf"
+        try:
+            with target.open("rb") as f:
+                head = f.read(min(size, 256 * 1024))
+        except OSError as exc:
+            res["risk_level"] = "medium"
+            res["findings"].append(f"GGUF 읽기 실패: {exc}")
+            return res
+        if len(head) < 24 or head[:4] != b"GGUF":
+            res["risk_level"] = "medium"
+            res["findings"].append("유효한 GGUF 매직 바이트(GGUF)가 아닙니다.")
+            return res
+        version, tensor_count, kv_count = struct.unpack_from("<IQQ", head, 4)
+        res["safe_to_load"] = True
+        res["metadata"] = {
+            "gguf_version": version,
+            "tensor_count": tensor_count,
+            "kv_count": kv_count,
+        }
+        res["findings"].append(
+            f"GGUF v{version} 헤더 확인(텐서 {tensor_count}개, 메타 항목 {kv_count}개)."
+        )
+        head_text = head.decode("utf-8", errors="ignore")
+        if any(tok in head_text for tok in ("__import__", "os.system", "subprocess.Popen")):
+            res["risk_level"] = "high"
+            res["safe_to_load"] = False
+            res["findings"].append("GGUF 메타데이터 영역에서 의심스러운 코드 실행 문자열이 발견되었습니다.")
+        elif "tokenizer.chat_template" in head_text:
+            res["findings"].append("tokenizer.chat_template 포함(Jinja 템플릿 사용 모델).")
+        return res
+
+    if ext in {".pt", ".pth", ".ckpt", ".pkl", ".joblib"}:
+        dangerous: list[dict[str, Any]] = []
+        pkl_sources = 0
+        if zipfile.is_zipfile(target):
+            res["format"] = "pytorch_zip_pickle"
+            try:
+                with zipfile.ZipFile(target, "r") as zf:
+                    pkl_names = [n for n in zf.namelist() if n.endswith(".pkl")]
+                    res["metadata"]["pickle_entries"] = pkl_names[:20]
+                    for pname in pkl_names:
+                        info = zf.getinfo(pname)
+                        if info.file_size > 16 * 1024 * 1024:
+                            res["findings"].append(f"대용량 pickle 엔트리({pname}, {info.file_size:,} bytes) 앞 16 MiB만 스캔.")
+                        with zf.open(pname, "r") as pf:
+                            raw = pf.read(16 * 1024 * 1024)
+                        pkl_sources += 1
+                        dangerous.extend(_scan_pickle_bytes_static(raw, pname))
+            except (OSError, zipfile.BadZipFile) as exc:
+                res["risk_level"] = "medium"
+                res["findings"].append(f"ZIP 기반 PyTorch 아카이브 검사 실패: {exc}")
+                return res
+        else:
+            res["format"] = "pickle"
+            try:
+                with target.open("rb") as f:
+                    raw = f.read(min(size, 16 * 1024 * 1024))
+                pkl_sources = 1
+                dangerous.extend(_scan_pickle_bytes_static(raw, target.name))
+            except OSError as exc:
+                res["risk_level"] = "medium"
+                res["findings"].append(f"Pickle 파일 읽기 실패: {exc}")
+                return res
+
+        res["dangerous_opcodes"] = dangerous[:50]
+        if dangerous:
+            res["risk_level"] = "high"
+            res["safe_to_load"] = False
+            targets = ", ".join(sorted({d["target"] for d in dangerous})[:8])
+            res["findings"].append(
+                f"[위험] 역직렬화 시 임의 코드 실행 가능한 Pickle Opcode {len(dangerous)}건 탐지: {targets}"
+            )
+        else:
+            res["safe_to_load"] = True
+            res["findings"].append(
+                f"Pickle Opcode 정적 스캔 완료({pkl_sources}개 스트림): 고위험 시스템 호출 Opcode 미탐지."
+            )
+        return res
+
+    if ext == ".onnx":
+        res["format"] = "onnx"
+        try:
+            with target.open("rb") as f:
+                head = f.read(min(size, 2 * 1024 * 1024))
+        except OSError as exc:
+            res["risk_level"] = "medium"
+            res["findings"].append(f"ONNX 읽기 실패: {exc}")
+            return res
+        txt = head.decode("utf-8", errors="ignore")
+        if "../" in txt or "..\\" in txt:
+            res["risk_level"] = "high"
+            res["safe_to_load"] = False
+            res["findings"].append("[주의] ONNX 헤더/외부 데이터 경로에 상위 디렉터리 탈출(../) 패턴이 감지되었습니다.")
+        else:
+            res["safe_to_load"] = True
+            res["findings"].append("ONNX 헤더 스캔 완료: 경로 탈출 패턴 미탐지.")
+        return res
+
+    return res
 
 
 def _extract_pe_core_with_overlay(
@@ -828,6 +1057,10 @@ def run_selected_pipeline(
     pe_target = pe_core_path if pe_core_path is not None else work_target
     pe_size = pe_overlay_info["pe_core_size_bytes"] if pe_overlay_info is not None else file_size
 
+    model_inspection: dict[str, Any] | None = None
+    if not (cancel_event is not None and cancel_event.is_set()) and target.suffix.lower() in MODEL_EXTENSIONS:
+        model_inspection = inspect_ai_model_file(work_target)
+
     report: dict[str, Any] = {
         "file": str(target),
         "size_bytes": file_size,
@@ -840,6 +1073,8 @@ def run_selected_pipeline(
     }
     if pe_overlay_info is not None:
         report["pe_overlay"] = pe_overlay_info
+    if model_inspection is not None:
+        report["model_inspection"] = model_inspection
     rea_data: dict[str, Any] = {"available": False, "status": "skipped", "reason": "Skipped (disabled in Control Panel)"}
     tools: dict[str, Any] = {}
 
@@ -888,6 +1123,8 @@ def run_selected_pipeline(
             report["analysis_mode"] = analysis_mode
             if pe_overlay_info is not None:
                 report["pe_overlay"] = pe_overlay_info
+            if model_inspection is not None:
+                report["model_inspection"] = model_inspection
             stages.append({
                 "name": "decepticon",
                 "status": "ok",
@@ -1183,11 +1420,22 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         stage.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}
         for stage in stages
     ) or bool((report.get("pipeline") or {}).get("cancelled"))
-    if yara_matches > 0 or (risk_score is not None and risk_score >= 15) or capa_rules >= 15:
+    model_risk = str((report.get("model_inspection") or {}).get("risk_level") or "")
+    if (
+        yara_matches > 0
+        or (risk_score is not None and risk_score >= 15)
+        or capa_rules >= 15
+        or model_risk == "high"
+    ):
         severity = "high"
-    elif (risk_score is not None and risk_score >= 5) or capa_rules > 0 or floss_obf > 0:
+    elif (
+        (risk_score is not None and risk_score >= 5)
+        or capa_rules > 0
+        or floss_obf > 0
+        or model_risk == "medium"
+    ):
         severity = "medium"
-    elif incomplete:
+    elif incomplete and not report.get("model_inspection"):
         severity = "unknown"
 
     return {
@@ -1792,6 +2040,13 @@ def build_actionable_guidance(
             f"• [대용량 PE 분리 분석] 전체 {ov.get('original_size_bytes', 0) / (1024 * 1024):.1f} MiB 중 "
             f"PE 코어({ov.get('pe_core_size_bytes', 0) / (1024 * 1024):.2f} MiB)로 정적/행위 분석을 수행하고, "
             f"Overlay 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+        )
+    if "model_inspection" in report:
+        mi = report["model_inspection"]
+        findings = "; ".join(mi.get("findings") or [])
+        reasons.append(
+            f"• [AI 모델 정적 점검: {mi.get('format', '-')}] 실행/역직렬화 없이 헤더·메타데이터·Opcode를 검사했습니다.\n"
+            f"  → 점검 결과: {findings}"
         )
     if not reasons and overall["severity"] == "unknown":
         reasons.append("• [검사 미완료] 일부 분석이 완료되지 않아 안전 여부를 판단할 수 없습니다.")
