@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 from typing import Any, Callable
 
-SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
+SETTINGS_PATH = (
+    Path(sys.executable).resolve().parent / "settings.json"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent / "settings.json"
+)
 
 THEMES: dict[str, dict[str, str]] = {
     "다크": {

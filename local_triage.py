@@ -1673,6 +1673,15 @@ _SYMBOL_SCORE_WEIGHTS = (
     ("crypto", "암호화 API", 1),
     ("sanitizers", "보안 새니타이저(-)", -2),
 )
+_SYMBOL_SCORE_WEIGHTS_EN = {
+    "command_exec": "Command/Process Execution API",
+    "dynamic_code": "Dynamic Code/Memory API",
+    "dangerous_c": "Memory-Unsafe C Function",
+    "network": "Network Communication API",
+    "anti_debug": "Anti-Debugging API",
+    "crypto": "Cryptography API",
+    "sanitizers": "Security Sanitizer (-)",
+}
 _PACKER_STUB_APIS = {
     "LoadLibraryA",
     "LoadLibraryW",
@@ -1685,19 +1694,22 @@ _PACKER_STUB_APIS = {
 def explain_triage_risk(
     report: dict[str, Any],
     rea_data: dict[str, Any] | None = None,
+    lang: str = "ko",
 ) -> dict[str, Any]:
     """Explain why the triage risk score occurred and how packer/signature/CAPA context affects it."""
+    is_ko = lang == "ko"
     symbols = report.get("symbols") or {}
     decepticon_ran = "symbols" in report
     risk_score = symbols.get("risk_score", 0) if decepticon_ran else None
 
     breakdown: list[dict[str, Any]] = []
     if decepticon_ran:
-        for key, label, weight in _SYMBOL_SCORE_WEIGHTS:
+        for key, label_ko, weight in _SYMBOL_SCORE_WEIGHTS:
             items = [str(x) for x in (symbols.get(key) or [])]
             if not items:
                 continue
             delta = len(items) * weight
+            label = label_ko if is_ko else _SYMBOL_SCORE_WEIGHTS_EN.get(key, key)
             breakdown.append(
                 {
                     "category": key,
@@ -1773,43 +1785,82 @@ def explain_triage_risk(
             authenticode_verified = bool(cert_raw.get("authenticode_verified"))
 
     context_notes: list[str] = []
-    if breakdown:
-        parts = [
-            f"{b['label']} {b['count']}건({b['delta']:+d}점: {', '.join(b['items'][:5])})"
-            for b in breakdown
-        ]
-        context_notes.append(f"위험 점수({risk_score}점) 산정 내역: " + " + ".join(parts))
-    elif decepticon_ran:
-        context_notes.append("위험 점수(0점): 탐지된 고위험 API 심볼이 없습니다.")
+    if is_ko:
+        if breakdown:
+            parts = [
+                f"{b['label']} {b['count']}건({b['delta']:+d}점: {', '.join(b['items'][:5])})"
+                for b in breakdown
+            ]
+            context_notes.append(f"위험 점수({risk_score}점) 산정 내역: " + " + ".join(parts))
+        elif decepticon_ran:
+            context_notes.append("위험 점수(0점): 탐지된 고위험 API 심볼이 없습니다.")
 
-    if packer_stub_likely:
-        p_label = packer_name or f"엔트로피 {entropy}"
-        context_notes.append(
-            f"패킹 맥락 해석: {p_label} 패킹 환경에서 언패커 스텁이 실행 시 사용하는 기본 API"
-            f"({', '.join(sorted(dyn_items))})만 탐지되었으며, 명령 실행·네트워크·안티디버깅 API는 없습니다."
-        )
-    if capa_packer_limited:
-        context_notes.append(
-            "CAPA 분석 제한: 패킹으로 인해 CAPA가 실제 내부 로직이 아닌 언패커 스텁 위주로만 분석했습니다(언패킹 후 재검사 시 상세 행위 확인 가능)."
-        )
-    if signed is True:
-        context_notes.append(
-            "디지털 서명: 유효한 코드 서명 테이블/Authenticode 서명이 확인되었습니다(정상 유틸리티 가능성 참고)."
-            if authenticode_verified
-            else "디지털 서명: PE 인증서 테이블이 존재합니다(서명자/유효성은 Windows 속성에서 추가 확인 가능)."
-        )
-    elif signed is False:
-        context_notes.append("디지털 서명: 코드 서명이 확인되지 않았습니다.")
+        if packer_stub_likely:
+            p_label = packer_name or f"엔트로피 {entropy}"
+            context_notes.append(
+                f"패킹 맥락 해석: {p_label} 패킹 환경에서 언패커 스텁이 실행 시 사용하는 기본 API"
+                f"({', '.join(sorted(dyn_items))})만 탐지되었으며, 명령 실행·네트워크·안티디버깅 API는 없습니다."
+            )
+        if capa_packer_limited:
+            context_notes.append(
+                "CAPA 분석 제한: 패킹으로 인해 CAPA가 실제 내부 로직이 아닌 언패커 스텁 위주로만 분석했습니다(언패킹 후 재검사 시 상세 행위 확인 가능)."
+            )
+        if signed is True:
+            context_notes.append(
+                "디지털 서명: 유효한 코드 서명 테이블/Authenticode 서명이 확인되었습니다(정상 유틸리티 가능성 참고)."
+                if authenticode_verified
+                else "디지털 서명: PE 인증서 테이블이 존재합니다(서명자/유효성은 Windows 속성에서 추가 확인 가능)."
+            )
+        elif signed is False:
+            context_notes.append("디지털 서명: 코드 서명이 확인되지 않았습니다.")
 
-    overlay = report.get("pe_overlay")
-    if isinstance(overlay, dict):
-        orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
-        core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
-        ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
-        context_notes.append(
-            f"대용량 PE 분리 분석: 전체 {orig_mib:.1f} MiB 중 PE 실행 코드({core_mib:.2f} MiB)로 Decepticon·REA·CAPA·FLOSS를 수행하고, "
-            f"Overlay({ov_mib:.1f} MiB) 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
-        )
+        overlay = report.get("pe_overlay")
+        if isinstance(overlay, dict):
+            orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
+            core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
+            ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
+            context_notes.append(
+                f"대용량 PE 분리 분석: 전체 {orig_mib:.1f} MiB 중 PE 실행 코드({core_mib:.2f} MiB)로 Decepticon·REA·CAPA·FLOSS를 수행하고, "
+                f"Overlay({ov_mib:.1f} MiB) 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+            )
+    else:
+        if breakdown:
+            parts = [
+                f"{b['label']} x{b['count']} ({b['delta']:+d} pts: {', '.join(b['items'][:5])})"
+                for b in breakdown
+            ]
+            context_notes.append(f"Risk score ({risk_score} pts) breakdown: " + " + ".join(parts))
+        elif decepticon_ran:
+            context_notes.append("Risk score (0 pts): No high-risk API symbols detected.")
+
+        if packer_stub_likely:
+            p_label = packer_name or f"Entropy {entropy}"
+            context_notes.append(
+                f"Packer context: Only standard unpacker-stub APIs ({', '.join(sorted(dyn_items))}) "
+                f"were detected under {p_label}; no command execution, network, or anti-debug APIs were found."
+            )
+        if capa_packer_limited:
+            context_notes.append(
+                "CAPA limitation: Because the binary appears packed, CAPA mostly analyzed the unpacker stub rather than inner logic."
+            )
+        if signed is True:
+            context_notes.append(
+                "Digital signature: Valid code signature / Authenticode verified."
+                if authenticode_verified
+                else "Digital signature: PE certificate table present (verify signer/trust in Windows properties)."
+            )
+        elif signed is False:
+            context_notes.append("Digital signature: No valid code signature detected.")
+
+        overlay = report.get("pe_overlay")
+        if isinstance(overlay, dict):
+            orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
+            core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
+            ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
+            context_notes.append(
+                f"Large PE split analysis: Ran Decepticon/REA/CAPA/FLOSS on PE core ({core_mib:.2f} MiB of {orig_mib:.1f} MiB), "
+                f"and YARA/hash/signature checks on the full file including overlay ({ov_mib:.1f} MiB)."
+            )
 
     return {
         "risk_score": risk_score,
@@ -1825,13 +1876,15 @@ def explain_triage_risk(
 def build_developer_release_checklist(
     report: dict[str, Any],
     rea_data: dict[str, Any] | None = None,
+    lang: str = "ko",
 ) -> dict[str, Any]:
     """Translate 5-tool static findings into an app-developer pre-release security & AV-FP checklist."""
+    is_ko = lang == "ko"
     binary = report.get("binary") or {}
     packer = report.get("packer") or {}
     symbols = report.get("symbols") or {}
     interesting = report.get("interesting_strings") or {}
-    risk_exp = explain_triage_risk(report, rea_data)
+    risk_exp = explain_triage_risk(report, rea_data, lang=lang)
     target_extension = Path(str(report.get("file") or "")).suffix.lower()
     non_pe_file = target_extension in NON_PE_EXTENSIONS
     batch_file = target_extension in BATCH_EXTENSIONS
@@ -1891,14 +1944,68 @@ def build_developer_release_checklist(
     )
 
     hardening_items = [
-        ("ASLR (주소 공간 무작위화)", aslr),
-        ("DEP / NX (데이터 실행 방지)", dep),
-        ("CFG (제어 흐름 보호)", cfg),
-        ("디지털 서명 (Authenticode)", signature_state),
+        ("ASLR (주소 공간 무작위화)" if is_ko else "ASLR (Address Space Layout Randomization)", aslr),
+        ("DEP / NX (데이터 실행 방지)" if is_ko else "DEP / NX (Data Execution Prevention)", dep),
+        ("CFG (제어 흐름 보호)" if is_ko else "CFG (Control Flow Guard)", cfg),
+        ("디지털 서명 (Authenticode)" if is_ko else "Digital Signature (Authenticode)", signature_state),
     ]
 
     av_fp_risks: list[str] = []
     recommendations: list[str] = []
+
+    if not is_ko:
+        if packer.get("likely_packed"):
+            p_name = packer.get("packer") or f"Entropy {packer.get('entropy', '-')}"
+            av_fp_risks.append(f"[AV False-Positive Risk] Packing detected ({p_name}) — packers like UPX often trigger heuristic alerts.")
+            recommendations.append("Avoid runtime packers such as UPX for release builds.")
+        if signed is False:
+            av_fp_risks.append("[Trust Warning] Unsigned binary — may trigger SmartScreen or AV reputation warnings.")
+            recommendations.append("Sign the binary with Authenticode or publish its SHA-256 checksum alongside it.")
+        if aslr == "disabled":
+            recommendations.append("Enable ASLR (/DYNAMICBASE) in compiler/linker flags.")
+        if dep == "disabled":
+            recommendations.append("Enable DEP (/NXCOMPAT) in compiler/linker flags.")
+        if cfg == "disabled":
+            recommendations.append("Consider enabling Control Flow Guard (/guard:cf) for sensitive native binaries.")
+        if debug_rec == "enabled":
+            av_fp_risks.append("[Info Exposure] Debug record (PDB path) present — local build paths may be exposed.")
+            recommendations.append("Use /PDBALTPATH in release builds to strip local user paths.")
+        dyn_apis = set(symbols.get("dynamic_code") or [])
+        if dyn_apis & {"VirtualProtect", "VirtualAlloc", "CreateRemoteThread", "NtCreateThreadEx"}:
+            av_fp_risks.append(
+                f"[Behavioral Watch] Contains memory-protection/remote-thread APIs ({', '.join(sorted(dyn_apis))})."
+            )
+        if interesting.get("secret") or interesting.get("private_key"):
+            av_fp_risks.append("[Sensitive Data] Plaintext key/token pattern detected in binary or script.")
+            recommendations.append("Remove hardcoded keys/tokens and move them to external config or environment variables.")
+
+        lines = ["=== [Developer Pre-Release Security & False-Positive Check] ==="]
+        status_map = {
+            "enabled": "Good (Enabled)",
+            "disabled": "Disabled (Recommended)",
+            "unknown": "Unknown",
+            "not_applicable": "N/A",
+        }
+        lines.append("• Binary Hardening:")
+        for label, state in hardening_items:
+            lines.append(f"  - {label}: {status_map.get(state, state)}")
+        if av_fp_risks:
+            lines.append("• AV False-Positive & Exposure Check:")
+            lines.extend(f"  - {item}" for item in av_fp_risks)
+        else:
+            lines.append("• AV False-Positive & Exposure Check: No notable triggers (packing, plaintext keys, etc.)")
+        if batch_file:
+            lines.append("• Batch Script Signature Policy: Not Checked")
+        if recommendations:
+            lines.append("• Recommendations:")
+            lines.extend(f"  - {rec}" for rec in recommendations)
+        return {
+            "hardening": dict(hardening_items),
+            "av_fp_risks": av_fp_risks,
+            "recommendations": recommendations,
+            "script_signature_policy": "not_checked" if batch_file else None,
+            "formatted_text": "\n".join(lines),
+        }
 
     if packer.get("likely_packed"):
         p_name = packer.get("packer") or f"엔트로피 {packer.get('entropy', '-')}"
@@ -1956,18 +2063,33 @@ def build_developer_release_checklist(
     }
 
 
-def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str:
+def format_extension_tool_display(
+    name: str, tool_result: dict[str, Any], *, lang: str = "ko"
+) -> str:
     """Format an extension tool tab with a human-readable summary above raw JSON."""
-    lines = [
-        f"=== {name.upper()} 요약 ===",
-        f"상태: {tool_result.get('status', 'unknown')} | 소요: {tool_result.get('duration_seconds', 0.0)}초",
-    ]
-    if tool_result.get("version"):
-        lines.append(f"버전: {tool_result['version']}")
-    if tool_result.get("executable"):
-        lines.append(f"실행 파일: {tool_result['executable']}")
-    if tool_result.get("summary"):
-        lines.append(f"요약: {tool_result['summary']}")
+    is_ko = lang == "ko"
+    if is_ko:
+        lines = [
+            f"=== {name.upper()} 요약 ===",
+            f"상태: {tool_result.get('status', 'unknown')} | 소요: {tool_result.get('duration_seconds', 0.0)}초",
+        ]
+        if tool_result.get("version"):
+            lines.append(f"버전: {tool_result['version']}")
+        if tool_result.get("executable"):
+            lines.append(f"실행 파일: {tool_result['executable']}")
+        if tool_result.get("summary"):
+            lines.append(f"요약: {tool_result['summary']}")
+    else:
+        lines = [
+            f"=== {name.upper()} Summary ===",
+            f"Status: {tool_result.get('status', 'unknown')} | Duration: {tool_result.get('duration_seconds', 0.0)}s",
+        ]
+        if tool_result.get("version"):
+            lines.append(f"Version: {tool_result['version']}")
+        if tool_result.get("executable"):
+            lines.append(f"Executable: {tool_result['executable']}")
+        if tool_result.get("summary"):
+            lines.append(f"Summary: {tool_result['summary']}")
 
     if tool_result.get("status") == "ok":
         output = tool_result.get("output")
@@ -1977,8 +2099,16 @@ def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str
             if "appears to be packed" in str(tool_result.get("stderr") or "").lower() or any(
                 "packer file limitation" in r.lower() for r in rules
             ):
-                lines.append("\n[주의] 패킹된 바이너리로 감지되어 언패커 스텁 위주의 제한된 행위만 탐지되었을 수 있습니다.")
-            lines.append(f"\n[탐지된 기능 ({len(rules)}건)]")
+                lines.append(
+                    "\n[주의] 패킹된 바이너리로 감지되어 언패커 스텁 위주의 제한된 행위만 탐지되었을 수 있습니다."
+                    if is_ko
+                    else "\n[Warning] Binary appears packed; CAPA may only show limited unpacker-stub behavior."
+                )
+            lines.append(
+                f"\n[탐지된 기능 ({len(rules)}건)]"
+                if is_ko
+                else f"\n[Detected Capabilities ({len(rules)})]"
+            )
             for r in rules:
                 meta = (rules_dict.get(r) or {}).get("meta") if isinstance(rules_dict.get(r), dict) else None
                 tags: list[str] = []
@@ -2000,27 +2130,38 @@ def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str
         elif name == "floss":
             fs = summarize_floss_output(output, limit=None, max_str_len=None)
             cnt = fs["counts"]
+            stat_hdr = "[문자열 통계]" if is_ko else "[String Stats]"
             lines.append(
-                f"\n[문자열 통계] static={cnt.get('static', 0)} / "
+                f"\n{stat_hdr} static={cnt.get('static', 0)} / "
                 f"decoded={cnt.get('decoded', 0)} / stack={cnt.get('stack', 0)} / tight={cnt.get('tight', 0)}"
             )
-            for label, key in (
+            label_pairs = (
                 ("디코딩 문자열 (decoded)", "decoded"),
                 ("스택 문자열 (stack)", "stack"),
                 ("타이트 문자열 (tight)", "tight"),
                 ("주요 정적 문자열 (URL/키워드)", "interesting_static"),
-            ):
+            ) if is_ko else (
+                ("Decoded Strings (decoded)", "decoded"),
+                ("Stack Strings (stack)", "stack"),
+                ("Tight Strings (tight)", "tight"),
+                ("Notable Static Strings (URL/Keyword)", "interesting_static"),
+            )
+            for label, key in label_pairs:
                 vals = fs[key]
                 if vals:
                     lines.append(f"\n[{label}]")
                     for v in vals:
                         lines.append(f"  {v}")
         elif name == "yara" and isinstance(output, list):
-            lines.append(f"\n[매칭 룰 ({len(output)}건)]")
+            lines.append(
+                f"\n[매칭 룰 ({len(output)}건)]"
+                if is_ko
+                else f"\n[Matched Rules ({len(output)})]"
+            )
             for m in output:
                 lines.append(f"  - {m}")
 
-    lines.append("\n=== 원본 JSON ===")
+    lines.append("\n=== 원본 JSON ===" if is_ko else "\n=== Raw JSON ===")
     lines.append(json.dumps(tool_result, ensure_ascii=False, indent=2))
     return "\n".join(lines)
 
@@ -4208,17 +4349,27 @@ def _html_shell(
     meta: str,
     body_html: str,
     nav_html: str = "",
+    *,
+    lang: str = "ko",
 ) -> str:
     esc = html.escape
     escaped_title = esc(title)
     nav_block = f"<nav class='part-nav no-print'>{nav_html}</nav>" if nav_html else ""
+    if lang == "ko":
+        lbl_dir, lbl_port, lbl_land, lbl_full, lbl_print = (
+            "보기/인쇄 방향:", "세로 A4", "가로 A4", "전체 폭", "인쇄 / PDF"
+        )
+    else:
+        lbl_dir, lbl_port, lbl_land, lbl_full, lbl_print = (
+            "View / Print Layout:", "Portrait A4", "Landscape A4", "Full Width", "Print / PDF"
+        )
     toolbar = (
         "<div class='toolbar no-print'>"
-        "<span>보기/인쇄 방향:</span>"
-        "<button type='button' onclick=\"setLayout('portrait')\">세로 A4</button>"
-        "<button type='button' onclick=\"setLayout('landscape')\">가로 A4</button>"
-        "<button type='button' onclick=\"setLayout('full')\">전체 폭</button>"
-        "<button type='button' onclick='window.print()'>인쇄 / PDF</button>"
+        f"<span>{lbl_dir}</span>"
+        f"<button type='button' onclick=\"setLayout('portrait')\">{lbl_port}</button>"
+        f"<button type='button' onclick=\"setLayout('landscape')\">{lbl_land}</button>"
+        f"<button type='button' onclick=\"setLayout('full')\">{lbl_full}</button>"
+        f"<button type='button' onclick='window.print()'>{lbl_print}</button>"
         "</div>"
     )
     extra_css, hl_js = search_css_and_highlight_js()
@@ -4227,7 +4378,7 @@ def _html_shell(
         "<style>"
         "*{box-sizing:border-box}"
         "body{margin:0;padding:18px;background:#eceff3;color:#1f2328;"
-        "font-family:'Malgun Gothic','맑은 고딕',system-ui,sans-serif;font-size:13.5px;line-height:1.55}"
+        "font-family:'Malgun Gothic',system-ui,sans-serif;font-size:13.5px;line-height:1.55}"
         ".sheet{margin:0 auto;max-width:210mm;background:#fff;padding:16mm;box-shadow:0 2px 14px #0002;border-radius:6px}"
         "body.layout-landscape .sheet{max-width:297mm}"
         "body.layout-full .sheet{max-width:100%}"
@@ -4269,8 +4420,9 @@ def _html_shell(
         "</script>"
         f"{hl_js}"
     )
+    html_lang = html.escape(lang or "ko")
     return (
-        "<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{escaped_title}</title>{style}</head>"
         f"<body>{toolbar}<main class='sheet'>"
@@ -4279,7 +4431,7 @@ def _html_shell(
     )
 
 
-def _render_pipeline_html_table(report: dict[str, Any]) -> str:
+def _render_pipeline_html_table(report: dict[str, Any], *, lang: str = "ko") -> str:
     esc = html.escape
     pipeline = report.get("pipeline")
     if not isinstance(pipeline, dict):
@@ -4298,10 +4450,16 @@ def _render_pipeline_html_table(report: dict[str, Any]) -> str:
             f"<td>{stage.get('duration_seconds', 0.0)}s</td>"
             f"<td>{esc(str(stage.get('summary', '')))}</td></tr>"
         )
+    if lang == "ko":
+        hdr = f"<h2>분석 파이프라인 실행 경과 (총 {pipeline.get('duration_seconds', 0.0)}초)</h2>"
+        cols = ("순서", "도구", "상태", "소요", "요약")
+    else:
+        hdr = f"<h2>Analysis Pipeline Run Progress (Total {pipeline.get('duration_seconds', 0.0)}s)</h2>"
+        cols = ("#", "Tool", "Status", "Duration", "Summary")
     return (
-        f"<h2>분석 파이프라인 실행 경과 (총 {pipeline.get('duration_seconds', 0.0)}초)</h2>"
-        "<table><thead><tr><th style='width:46px'>순서</th><th style='width:110px'>도구</th>"
-        "<th style='width:110px'>상태</th><th style='width:76px'>소요</th><th>요약</th></tr></thead>"
+        f"{hdr}"
+        f"<table><thead><tr><th style='width:46px'>{cols[0]}</th><th style='width:110px'>{cols[1]}</th>"
+        f"<th style='width:110px'>{cols[2]}</th><th style='width:76px'>{cols[3]}</th><th>{cols[4]}</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
 
@@ -4366,8 +4524,15 @@ def render_html_report(
         if markup.encode("utf-8").decode("utf-8") != markup:
             raise ValueError("HTML UTF-8 검증에 실패했습니다.")
         return markup
-    guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
-    ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
+    is_ko = lang == "ko"
+    guidance_hdr = (
+        "권장 다음 단계 (전문가 지표 + 일반 사용자 안내)"
+        if is_ko
+        else "Recommended Next Steps (Technical + User Guidance)"
+    )
+    ai_hdr = "AI 요약" if is_ko else "AI Summary"
+    guidance_block = f"<h2>{guidance_hdr}</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
+    ai_block = f"<h2>{ai_hdr}</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
     if "items" in report:
         title = f"Folder Audit — {report.get('root', '')}"
         meta = (
@@ -4379,34 +4544,50 @@ def render_html_report(
         error_lines = "\n".join(
             f"{item['path']}: {item['error']}" for item in report.get("errors", [])
         )
-        error_block = f"<h2>미검사 파일</h2><pre>{esc(error_lines)}</pre>" if error_lines else ""
-        body = f"{guidance_block}{ai_block}{error_block}<h2>점검 항목 ({len(items)}건)</h2>{_render_folder_table_html(items)}"
+        err_hdr = "미검사 파일" if is_ko else "Uninspected Files"
+        items_hdr = f"점검 항목 ({len(items)}건)" if is_ko else f"Checked Items ({len(items)})"
+        error_block = f"<h2>{err_hdr}</h2><pre>{esc(error_lines)}</pre>" if error_lines else ""
+        body = f"{guidance_block}{ai_block}{error_block}<h2>{items_hdr}</h2>{_render_folder_table_html(items)}"
     else:
         title = f"Triage Report — {report.get('file') or report.get('kind') or 'Report'}"
         overall = compute_overall_triage_summary(report)
-        risk_txt = "건너뜀 (-)" if overall["risk_score"] is None else str(overall["risk_score"])
+        if is_ko:
+            risk_txt = "건너뜀 (-)" if overall["risk_score"] is None else str(overall["risk_score"])
+            status_txt = overall["analysis_status_label"]
+        else:
+            risk_txt = "Skipped (-)" if overall["risk_score"] is None else str(overall["risk_score"])
+            status_en = {
+                "complete": "Complete",
+                "partial": "Partial",
+                "not_applicable": "N/A",
+                "failed": "Failed",
+                "not_inspected": "Not Inspected",
+            }
+            status_txt = status_en.get(overall.get("analysis_status", "not_inspected"), "Not Inspected")
         meta = (
             f"SHA-256: {report.get('sha256', '-')} | "
             f"SHA-512: {report.get('sha512', '-')} | "
             f"Size: {report.get('size_bytes', 0)} bytes | "
             f"Modified (mtime_ns): {report.get('mtime_ns', '-')} | "
-            f"Status: {overall['analysis_status_label']} | "
+            f"Status: {status_txt} | "
             f"Decepticon Risk: {risk_txt} | YARA: {overall['yara_matches']} | "
             f"CAPA: {overall['capa_rules']} | FLOSS Obfuscated: {overall['floss_obfuscated']}"
         )
-        pipeline_html = _render_pipeline_html_table(report)
+        pipeline_html = _render_pipeline_html_table(report, lang=lang)
         tools_blocks: list[str] = []
         for name, res in (report.get("tools") or {}).items():
             if isinstance(res, dict):
                 tools_blocks.append(
                     f"<h3>{esc(name.upper())}</h3>"
-                    f"<pre>{esc(format_extension_tool_display(name, res))}</pre>"
+                    f"<pre>{esc(format_extension_tool_display(name, res, lang=lang))}</pre>"
                 )
-        tools_html = f"<h2>도구별 상세 결과</h2>{''.join(tools_blocks)}" if tools_blocks else ""
-        raw_html = f"<h2>상세 JSON</h2><pre>{esc(json.dumps(report, ensure_ascii=False, indent=2))}</pre>"
+        tools_hdr = "도구별 상세 결과" if is_ko else "Tool Details"
+        raw_hdr = "상세 JSON" if is_ko else "Raw JSON"
+        tools_html = f"<h2>{tools_hdr}</h2>{''.join(tools_blocks)}" if tools_blocks else ""
+        raw_html = f"<h2>{raw_hdr}</h2><pre>{esc(json.dumps(report, ensure_ascii=False, indent=2))}</pre>"
         body = f"{guidance_block}{pipeline_html}{ai_block}{tools_html}{raw_html}"
 
-    markup = _html_shell(title, meta, body)
+    markup = _html_shell(title, meta, body, lang=lang)
     payload = markup.encode("utf-8")
     if payload.decode("utf-8") != markup:
         raise ValueError("HTML UTF-8 검증에 실패했습니다.")
@@ -4502,16 +4683,22 @@ def export_html_bundle(
         for name, res in (report.get("tools") or {}).items():
             if isinstance(res, dict):
                 tool_anchored, tool_lines = add_line_anchors(
-                    format_extension_tool_display(name, res)
+                    format_extension_tool_display(name, res, lang=lang)
                 )
                 parts.append((
-                    f"{name.upper()} 상세 결과",
-                    f"<h2>{esc(name.upper())} 상세 결과</h2><pre>{tool_anchored}</pre>",
+                    f"{name.upper()} 상세 결과" if lang == "ko" else f"{name.upper()} Details",
+                    f"<h2>{esc(name.upper())} {'상세 결과' if lang == 'ko' else 'Details'}</h2><pre>{tool_anchored}</pre>",
                     tool_lines,
                 ))
-        pipeline_html = _render_pipeline_html_table(report)
-        guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
-        ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
+        pipeline_html = _render_pipeline_html_table(report, lang=lang)
+        guidance_hdr = (
+            "권장 다음 단계 (전문가 지표 + 일반 사용자 안내)"
+            if lang == "ko"
+            else "Recommended Next Steps (Technical + User Guidance)"
+        )
+        ai_hdr = "AI 요약" if lang == "ko" else "AI Summary"
+        guidance_block = f"<h2>{guidance_hdr}</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
+        ai_block = f"<h2>{ai_hdr}</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
         index_summary = f"{guidance_block}{pipeline_html}{ai_block}"
 
     written: list[Path] = []

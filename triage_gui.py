@@ -82,12 +82,18 @@ from theme import (
     load_settings,
     save_settings,
 )
+from web_export_license import activate_web_export, is_web_export_licensed
 
 MODEL_PRESETS: list[str] = []
 
 
 def _setup_logging() -> logging.Logger:
-    log_dir = Path(__file__).resolve().parent / "logs"
+    base_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    log_dir = base_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"app_{datetime.now().strftime('%Y%m%d')}.log"
     logger = logging.getLogger("DecepticonTriageGUI")
@@ -162,6 +168,8 @@ class TriageApp:
         self._available_models: list[str] = []
         self._last_report: dict | None = None
         self._last_ai_text: str = ""
+        self._last_ai_notice_key: str | None = None
+        self._last_rea_data: dict | None = None
         self._last_folder_text: str = ""
         self._busy = False
         self._cancel_event: threading.Event | None = None
@@ -217,7 +225,7 @@ class TriageApp:
             self.root.after(200, self.check_llm_health)
 
     def _t(self, key: str) -> str:
-        return tr(self.lang, key)
+        return tr(getattr(self, "lang", "ko"), key)
 
     def _on_close(self) -> None:
         event = self._active_hash_comparison
@@ -754,11 +762,11 @@ class TriageApp:
         search_bar = tk.Frame(self.root, bg=t["panel"], padx=8, pady=4)
         search_bar.pack(fill="x", padx=10, pady=(0, 4))
         self._panel_widgets.append((search_bar, "panel"))
-        lbl_find = tk.Label(
-            search_bar, text="결과 검색:", bg=t["panel"], fg=t["muted"], font=FONT_UI
+        self.lbl_search = tk.Label(
+            search_bar, text="", bg=t["panel"], fg=t["muted"], font=FONT_UI
         )
-        lbl_find.pack(side="left", padx=(0, 6))
-        self._labels_fg.append((lbl_find, "panel", "muted"))
+        self.lbl_search.pack(side="left", padx=(0, 6))
+        self._labels_fg.append((self.lbl_search, "panel", "muted"))
 
         self.result_search_var = tk.StringVar(value="")
         self.ent_result_search = tk.Entry(
@@ -777,13 +785,13 @@ class TriageApp:
         self._entries.append(self.ent_result_search)
 
         self.btn_search_prev = RoundedButton(
-            search_bar, "이전", lambda: self._run_tab_search(-1), width=54, height=24, parent_bg=t["panel"]
+            search_bar, "", lambda: self._run_tab_search(-1), width=64, height=24, parent_bg=t["panel"]
         )
         self.btn_search_prev.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_search_prev, "panel"))
 
         self.btn_search_next = RoundedButton(
-            search_bar, "다음", lambda: self._run_tab_search(1), width=54, height=24, parent_bg=t["panel"]
+            search_bar, "", lambda: self._run_tab_search(1), width=64, height=24, parent_bg=t["panel"]
         )
         self.btn_search_next.pack(side="left", padx=(0, 8))
         self._buttons_by_parent.append((self.btn_search_next, "panel"))
@@ -796,7 +804,7 @@ class TriageApp:
         self._labels_fg.append((lbl_scnt, "panel", "muted"))
 
         self.btn_web_view = RoundedButton(
-            search_bar, "웹으로 보기", self.open_web_preview, width=88, height=24, parent_bg=t["panel"]
+            search_bar, "", self.open_web_preview, width=96, height=24, parent_bg=t["panel"]
         )
         self.btn_web_view.pack(side="right")
         self._buttons_by_parent.append((self.btn_web_view, "panel"))
@@ -1004,6 +1012,11 @@ class TriageApp:
         for key, tkey in (("format", "card_fmt"), ("packer", "card_packer"), ("risk", "card_risk"), ("sha256", "card_sha")):
             self.card_title_labels[key].configure(text=self._t(tkey))
 
+        self.lbl_search.configure(text=self._t("lbl_search"))
+        self.btn_search_prev.set_text(self._t("btn_prev"))
+        self.btn_search_next.set_text(self._t("btn_next"))
+        self.btn_web_view.set_text(self._t("btn_web_view"))
+
         tab_keys = ("tab_ai", "tab_static", "tab_rea", "tab_tools", "tab_folder", "tab_pc", "tab_json")
         for idx, tkey in enumerate(tab_keys):
             self.notebook.tab(idx, text=self._t(tkey))
@@ -1012,7 +1025,32 @@ class TriageApp:
 
         self._refresh_tool_readiness()
         self._update_llm_badge(self._llm_ok, count=self._llm_count)
-        if not self._last_report:
+        if self._last_report:
+            self._render_summary_cards(self._last_report)
+            if self._last_ai_notice_key:
+                self._last_ai_text = self._t(self._last_ai_notice_key)
+            self._set_lazy_generated(
+                self.txt_ai,
+                lambda r=self._last_report, rea=self._last_rea_data, txt=self._last_ai_text: self._compose_ai_tab_text(r, rea, txt),
+            )
+            if self.notebook.select() == str(self.txt_ai.master):
+                self._load_pending_text(self.txt_ai)
+            self._set_lazy_generated(
+                self.txt_static,
+                lambda r=self._last_report: self._format_static_detail(r),
+            )
+            if self.notebook.select() == str(self.txt_static.master):
+                self._load_pending_text(self.txt_static)
+            tools = self._last_report.get("tools") or {}
+            for name in ("capa", "floss", "yara"):
+                widget = self.tool_result_texts[name]
+                if name in tools:
+                    res = tools[name]
+                    self._set_lazy_generated(
+                        widget,
+                        lambda n=name, d=res: format_extension_tool_display(n, d, lang=self.lang),
+                    )
+        else:
             self.status_var.set(self._t("status_ready"))
         if persist:
             self._persist_settings()
@@ -1083,7 +1121,7 @@ class TriageApp:
         if isinstance(content, str):
             self._set_text(widget, content)
             return
-        self._set_text(widget, "[결과 생성 중...]")
+        self._set_text(widget, self._t("generating_placeholder"))
         generation = self._text_gen[widget]
         self._generating_texts.add(widget)
         result: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
@@ -1166,14 +1204,14 @@ class TriageApp:
         if widget in self._pending_tab_texts:
             self._load_pending_text(widget)
         if widget in self._generating_texts or widget in self._loading_texts:
-            self.search_count_var.set("결과 생성 중")
+            self.search_count_var.set(self._t("search_generating"))
             return
         query = self.result_search_var.get()
         matches = find_text_matches(widget, query)
         self._search_matches = matches
         if not matches:
             self._search_index = -1
-            self.search_count_var.set("0건" if query.strip() else "")
+            self.search_count_var.set(self._t("search_no_match") if query.strip() else "")
             return
         next_idx = 0 if self._search_index < 0 else (self._search_index + step)
         self._search_index = focus_match(widget, matches, next_idx)
@@ -1238,10 +1276,11 @@ class TriageApp:
 
     def browse_file(self) -> None:
         selected = filedialog.askopenfilename(
-            title="분석할 파일 선택",
+            title=self._t("dlg_browse_title"),
             filetypes=[
-                ("실행/스크립트 파일", "*.exe *.dll *.sys *.ps1 *.bat *.cmd *.vbs *.js *.py"),
-                ("모든 파일", "*.*"),
+                (self._t("filter_all"), "*.*"),
+                (self._t("filter_exec_script"), "*.exe *.dll *.sys *.ps1 *.bat *.cmd *.vbs *.js *.py"),
+                (self._t("filter_config_log"), "*.json *.jsonl *.yaml *.yml *.log *.txt"),
             ],
         )
         if selected:
@@ -1305,7 +1344,7 @@ class TriageApp:
         guidance = build_actionable_guidance(report, rea_data, lang=self.lang)
         body = (ai_text or "").strip()
         if body:
-            return f"{guidance}\n\n=== [로컬 LLM 요약] ===\n{body}"
+            return f"{guidance}\n\n{self._t('llm_summary_header')}\n{body}"
         return guidance
 
     def _show_actions_menu(self) -> None:
@@ -1357,6 +1396,10 @@ class TriageApp:
         )
         menu.add_separator()
         menu.add_command(label=trusted_label, command=self.toggle_current_trusted_hash)
+        licensed, _ = is_web_export_licensed()
+        lic_label = self._t("act_web_license_on" if licensed else "act_web_license_free")
+        menu.add_separator()
+        menu.add_command(label=lic_label, command=self.manage_web_export_license)
 
         x = self.btn_actions.winfo_rootx()
         y = self.btn_actions.winfo_rooty() + self.btn_actions.winfo_height()
@@ -3053,22 +3096,30 @@ class TriageApp:
                 rea_data = analysis["rea"]
                 report["rea"] = self._summarize_rea_for_llm(rea_data)
                 ai_text = ""
+                ai_notice_key: str | None = None
                 if cancel_event.is_set():
-                    ai_text = "[사용자에 의해 분석이 중지되었습니다.]"
+                    ai_notice_key = "ai_stopped_notice"
+                    ai_text = self._t(ai_notice_key)
                 elif use_llm and llm_url and model:
                     self.root.after(
                         0,
-                        lambda: self.status_var.set(f"로컬 LLM({model}) 분석 요청 중..."),
+                        lambda m=model: self.status_var.set(self._t("llm_requesting").format(model=m)),
                     )
                     ai_text = query_local_llm(report, base_url=llm_url, model=model)
                 elif use_llm and not model:
-                    ai_text = "[모델명이 비어 있습니다 — '설정 · AI' 탭에서 모델을 입력하거나 선택하세요.]"
+                    ai_notice_key = "ai_model_empty_notice"
+                    ai_text = self._t(ai_notice_key)
                 elif not use_llm:
-                    ai_text = "[정적 분석 실행 종료 — 적용 가능한 검사 상태는 보고서를 확인하세요.]"
+                    ai_notice_key = "ai_static_only_notice"
+                    ai_text = self._t(ai_notice_key)
                 self.root.after(
                     0,
                     lambda: self._render_results(
-                        report, rea_data, ai_text, history_source=source
+                        report,
+                        rea_data,
+                        ai_text,
+                        history_source=source,
+                        ai_notice_key=ai_notice_key,
                     ),
                 )
             except InterruptedError:
@@ -3104,20 +3155,7 @@ class TriageApp:
             summary["tls_callbacks"] = lc.get("tls_callbacks") or lc.get("callbacks") or []
         return summary
 
-    def _render_results(
-        self,
-        report: dict,
-        rea_data: dict,
-        ai_text: str,
-        *,
-        record_history: bool = True,
-        history_source: str = "file_triage",
-    ) -> None:
-        self._cancel_event = None
-        self._last_report = report
-        self._last_ai_text = ai_text
-        self._last_rea_data = rea_data
-
+    def _render_summary_cards(self, report: dict) -> tuple[dict, bool]:
         overall = compute_overall_triage_summary(report)
         trusted = is_trusted_hash(str(report.get("sha256") or ""))
         t = self.colors
@@ -3125,28 +3163,30 @@ class TriageApp:
             b = report.get("binary", {})
             p = report.get("packer", {})
             fmt = f"{b.get('format', '-')} / {b.get('architecture', '-')} ({b.get('bitness', '-')}bit)"
-            packed_txt = "패킹 의심" if p.get("likely_packed") else "정상 범위"
-            packer_name = p.get("packer") or "없음"
+            packed_txt = self._t("packer_suspected") if p.get("likely_packed") else self._t("packer_normal")
+            packer_name = p.get("packer") or self._t("packer_none")
             ent = p.get("entropy", "-")
             self.meta_labels["format"].configure(text=fmt, fg=t["fg"])
             self.meta_labels["packer"].configure(
-                text=f"{packed_txt} ({packer_name}, 엔트로피 {ent})",
+                text=f"{packed_txt} ({packer_name}, {self._t('packer_entropy')} {ent})",
                 fg=t["warn"] if p.get("likely_packed") else t["fg"],
             )
-            risk_head = f"{overall['risk_score']}점"
+            risk_head = self._t("risk_score_fmt").format(score=overall["risk_score"])
         else:
-            self.meta_labels["format"].configure(text="건너뜀 (-)", fg=t["muted"])
-            self.meta_labels["packer"].configure(text="건너뜀 (-)", fg=t["muted"])
-            risk_head = "건너뜀 (-)"
+            skipped_txt = self._t("status_skipped")
+            self.meta_labels["format"].configure(text=skipped_txt, fg=t["muted"])
+            self.meta_labels["packer"].configure(text=skipped_txt, fg=t["muted"])
+            risk_head = skipped_txt
 
-        trust_tag = " [신뢰 예외]" if trusted else ""
+        trust_tag = f" {self._t('trust_tag')}" if trusted else ""
         risk_summary = (
             f"{risk_head} | YARA {overall['yara_matches']} · "
             f"CAPA {overall['capa_rules']} · FLOSS {overall['floss_obfuscated']}{trust_tag}"
         )
         if overall["batch_findings"]:
             risk_summary += f" · BAT {overall['batch_findings']}"
-        risk_summary += f" [{overall['analysis_status_label']}]"
+        status_key = f"analysis_status_{overall.get('analysis_status', 'not_inspected')}"
+        risk_summary += f" [{self._t(status_key)}]"
         sev = overall["severity"]
         risk_color = (
             t["success"]
@@ -3155,6 +3195,26 @@ class TriageApp:
         )
         self.meta_labels["risk"].configure(text=risk_summary, fg=risk_color)
         self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
+        return overall, trusted
+
+    def _render_results(
+        self,
+        report: dict,
+        rea_data: dict,
+        ai_text: str,
+        *,
+        record_history: bool = True,
+        history_source: str = "file_triage",
+        ai_notice_key: str | None = None,
+    ) -> None:
+        self._cancel_event = None
+        self._last_report = report
+        self._last_ai_text = ai_text
+        self._last_ai_notice_key = ai_notice_key
+        self._last_rea_data = rea_data
+
+        overall, trusted = self._render_summary_cards(report)
+        sev = overall["severity"]
         _LOG.info("File analyzed: %s (severity=%s, trusted=%s)", report.get("file"), sev, trusted)
 
         self._set_lazy_generated(
@@ -3187,7 +3247,7 @@ class TriageApp:
             self._set_lazy_generated(
                 self.tool_result_texts[name],
                 lambda n=name, result=tool_result: (
-                    format_extension_tool_display(n, result)
+                    format_extension_tool_display(n, result, lang=self.lang)
                 ),
             )
         pipeline = report.get("pipeline", {})
@@ -3251,7 +3311,7 @@ class TriageApp:
         lines: list[str] = []
         lines.extend(
             [
-                "=== 파일 해시 ===",
+                self._t("sec_file_hash"),
                 f"SHA-256: {report.get('sha256', '-')}",
                 f"SHA-512: {report.get('sha512', '-')}",
             ]
@@ -3259,8 +3319,8 @@ class TriageApp:
         rea_data = getattr(self, "_last_rea_data", None)
         s = report.get("symbols", {})
         if "symbols" in report:
-            risk_exp = explain_triage_risk(report, rea_data)
-            lines.append(f"\n=== 위험 점수 산정 근거 (총 {s.get('risk_score', 0)}점) ===")
+            risk_exp = explain_triage_risk(report, rea_data, lang=self.lang)
+            lines.append("\n" + self._t("sec_risk_rationale").format(score=s.get("risk_score", 0)))
             for note in risk_exp["context_notes"]:
                 lines.append(f"- {note}")
             lines.append(
@@ -3268,21 +3328,22 @@ class TriageApp:
                 + build_developer_release_checklist(
                     report,
                     rea_data,
+                    lang=self.lang,
                 )["formatted_text"]
             )
         if "model_inspection" in report:
             mi = report["model_inspection"]
-            lines.append(f"\n=== AI 모델 파일 정적 점검 ({mi.get('format', '-')}) ===")
-            lines.append(f"- 위험 수준: {mi.get('risk_level', '-')} | 안전 로딩 여부: {mi.get('safe_to_load')}")
+            lines.append("\n" + self._t("sec_model_inspect").format(fmt=mi.get("format", "-")))
+            lines.append(self._t("detail_model_risk").format(level=mi.get("risk_level", "-"), safe=mi.get("safe_to_load")))
             for item in mi.get("findings") or []:
                 lines.append(f"- {item}")
         if "source_inspection" in report:
             source = report["source_inspection"]
-            lines.append("\n=== Python 소스 파일 정적 점검 ===")
-            lines.append(f"- 상태: {source.get('status', '-')}")
-            lines.append("- 파일을 import하거나 실행하지 않았습니다.")
+            lines.append("\n" + self._t("sec_py_inspect"))
+            lines.append(self._t("detail_status").format(status=source.get("status", "-")))
+            lines.append(self._t("detail_py_not_exec"))
             if source.get("error"):
-                lines.append(f"- 오류: {source['error']}")
+                lines.append(self._t("detail_error").format(err=source["error"]))
             for item in source.get("findings") or []:
                 lines.append(
                     f"- {item.get('category', '-')}: "
@@ -3290,11 +3351,11 @@ class TriageApp:
                 )
         if "batch_inspection" in report:
             batch = report["batch_inspection"]
-            lines.append("\n=== 배치 스크립트 정적 검사 ===")
-            lines.append(f"- 상태: {batch.get('status', '-')}")
-            lines.append("- 파일을 실행하지 않고 알려진 명령 패턴만 검사했습니다.")
+            lines.append("\n" + self._t("sec_bat_inspect"))
+            lines.append(self._t("detail_status").format(status=batch.get("status", "-")))
+            lines.append(self._t("detail_bat_not_exec"))
             if batch.get("error"):
-                lines.append(f"- 오류: {batch['error']}")
+                lines.append(self._t("detail_error").format(err=batch["error"]))
             for item in batch.get("findings") or []:
                 lines.append(
                     f"- {item.get('category', '-')}: "
@@ -3303,7 +3364,7 @@ class TriageApp:
                 lines.extend(format_batch_finding_details(item))
 
         if "symbols" in report:
-            lines.append("\n=== 위험 API / 심볼 탐지 ===")
+            lines.append("\n" + self._t("sec_api_detect"))
             for key in (
                 "command_exec",
                 "dynamic_code",
@@ -3316,26 +3377,26 @@ class TriageApp:
                 if vals:
                     lines.append(f"- {key}: {', '.join(vals)}")
             if s.get("risk_score", 0) == 0:
-                lines.append("- 탐지된 위험 API 없음")
+                lines.append(self._t("detail_no_api"))
 
-            lines.append("\n=== 추출된 주요 문자열 ===")
+            lines.append("\n" + self._t("sec_strings"))
             interesting = report.get("interesting_strings", {})
             if not interesting:
-                lines.append("- 특이 문자열(URL/IP/시크릿 등) 없음")
+                lines.append(self._t("detail_no_strings"))
             else:
                 for cat, items in interesting.items():
-                    lines.append(f"[{cat}] ({len(items)}건)")
+                    lines.append(self._t("detail_count_fmt").format(cat=cat, count=len(items)))
                     for item in items:
                         lines.append(f"  {item}")
 
             hints = report.get("security_hints") or []
             if hints:
-                lines.append("\n=== 보안·라이선스 키워드 평문 노출 ===")
+                lines.append("\n" + self._t("sec_sec_hints"))
                 for h in hints:
                     lines.append(f"  {h}")
 
         if "script_preview" in report:
-            lines.append("\n=== 스크립트 미리보기 ===")
+            lines.append("\n" + self._t("sec_script_preview"))
             lines.append(report["script_preview"])
         return "\n".join(lines)
 
@@ -3364,6 +3425,86 @@ class TriageApp:
         stem = Path(str(report.get("file") or "target")).stem or "target"
         return f"triage_{stem}_{stamp}.json"
 
+    def manage_web_export_license(self) -> None:
+        ok, msg = is_web_export_licensed()
+        if ok:
+            messagebox.showinfo(self._t("lic_title"), self._t("lic_already").format(msg=msg), parent=self.root)
+            return
+        self._prompt_web_export_license()
+
+    def _ensure_web_export_license(self) -> bool:
+        ok, _ = is_web_export_licensed()
+        if ok:
+            return True
+        return self._prompt_web_export_license()
+
+    def _prompt_web_export_license(self) -> bool:
+        t = self.colors
+        dlg = tk.Toplevel(self.root)
+        dlg.title(self._t("lic_title"))
+        dlg.configure(bg=t["bg"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frame = tk.Frame(dlg, bg=t["bg"], padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+
+        lbl = tk.Label(
+            frame,
+            text=self._t("lic_desc"),
+            bg=t["bg"],
+            fg=t["fg"],
+            font=FONT_UI,
+            justify="left",
+            wraplength=480,
+        )
+        lbl.pack(anchor="w", pady=(0, 10))
+
+        serial_var = tk.StringVar(value="")
+        ent = tk.Entry(
+            frame,
+            textvariable=serial_var,
+            width=60,
+            bg=t["input"],
+            fg=t["fg"],
+            insertbackground=t["fg"],
+            relief="flat",
+            font=FONT_MONO,
+        )
+        ent.pack(fill="x", ipady=5, pady=(0, 12))
+        ent.focus_set()
+
+        result = {"ok": False}
+
+        def on_activate() -> None:
+            raw = serial_var.get().strip()
+            if not raw:
+                messagebox.showwarning(self._t("lic_title"), self._t("lic_empty"), parent=dlg)
+                return
+            ok, msg = activate_web_export(raw)
+            if not ok:
+                messagebox.showerror(self._t("lic_title"), self._t("lic_fail").format(msg=msg), parent=dlg)
+                return
+            result["ok"] = True
+            self.status_var.set(self._t("lic_ok"))
+            messagebox.showinfo(self._t("lic_title"), self._t("lic_ok"), parent=dlg)
+            dlg.destroy()
+
+        btn_row = tk.Frame(frame, bg=t["bg"])
+        btn_row.pack(fill="x")
+        RoundedButton(
+            btn_row, self._t("lic_cancel"), dlg.destroy, width=90, height=28, parent_bg=t["bg"]
+        ).pack(side="right", padx=(6, 0))
+        RoundedButton(
+            btn_row, self._t("lic_activate"), on_activate, width=100, height=28, accent=True, parent_bg=t["bg"]
+        ).pack(side="right")
+
+        ent.bind("<Return>", lambda _e: on_activate())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self.root.wait_window(dlg)
+        return result["ok"]
+
     def save_report(self) -> None:
         if not self._last_report:
             messagebox.showinfo("안내", "저장할 분석 결과가 없습니다.")
@@ -3383,6 +3524,8 @@ class TriageApp:
             return
         out = Path(path)
         ext = out.suffix.lower()
+        if ext == ".html" and not self._ensure_web_export_license():
+            return
         try:
             if ext == ".html":
                 written = export_html_bundle(
@@ -3519,6 +3662,8 @@ class TriageApp:
             return
         self._last_report = None
         self._last_ai_text = ""
+        self._last_ai_notice_key = None
+        self._last_rea_data = None
         self._last_folder_text = ""
         if hasattr(self, "_pending_tab_texts"):
             self._pending_tab_texts.clear()
@@ -3539,7 +3684,35 @@ class TriageApp:
         self.status_var.set("초기화되었습니다.")
 
 
+def _selftest() -> int:
+    from web_export_license import is_web_export_licensed, license_paths
+
+    _, _, pub_file = license_paths()
+    if not pub_file.is_file():
+        raise RuntimeError(f"Missing public key: {pub_file}")
+    licensed, _ = is_web_export_licensed()
+    if licensed:
+        raise RuntimeError("Unexpected default license activation")
+
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        app = TriageApp(root)
+        app._apply_language("en", persist=False)
+        root.update_idletasks()
+    finally:
+        root.destroy()
+    print("SELFTEST OK")
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv:
+        try:
+            return _selftest()
+        except Exception:
+            _LOG.exception("Selftest failed")
+            return 1
     initial = sys.argv[1] if len(sys.argv) > 1 else ""
     root = tk.Tk()
     TriageApp(root, initial_file=initial)

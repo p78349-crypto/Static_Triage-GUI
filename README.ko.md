@@ -1,4 +1,4 @@
-# Static_Triage-GUI v0.1.0 — 5-Tool Security Inspection Suite
+# Static_Triage-GUI v0.2.0 — 5-Tool Security Inspection Suite
 
 [English](./README.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 
@@ -19,6 +19,10 @@
 - Decepticon 정적 분석의 파일당 기본 제한은 **64 MiB**입니다. `설정 · AI`의 `Decepticon 64 MiB` 버튼에서 고성능 PC에 맞게 양의 정수를 직접 입력할 수 있으며, 설정은 저장됩니다. 제한을 높이면 많은 메모리를 사용하여 분석이 실패하거나 PC가 느려질 수 있습니다. 제한 초과 파일도 해시와 선택한 다른 도구는 계속 처리하며 미완료로 표시합니다. 해시는 청크 단위로 중지되지만 Decepticon 자체 처리는 내부 단계 사이에서 중지를 확인합니다. 폴더 점검과 PC 다운로드 점검에도 설정이 적용되며 PC 다운로드의 기존 2/15 MiB 형식별 제한은 별도로 유지됩니다. CLI는 기본 64 MiB를 사용합니다.
 - 폴더 점검에서 읽기 오류나 1,500개 파일 상한이 발생하면 미완료 사유를 표시하고 완전한 이력 기준으로 저장하거나 비교하지 않습니다. 폴더 감시 중 바쁜 동안 발견한 파일도 순차 검사하며, 개별 검사 오류 또는 사용자가 중지한 파일은 수동 재검사가 필요합니다. PC 점검은 중지를 지원하지 않으며 포트 조회 실패 시 오류를 표시합니다.
 - **로컬 LLM 자동 연동**: Ollama(`11434/v1`), `llama-server`, LM Studio 등 `/v1/models` 자동 감지 및 CLI 고위험 종료 코드(`--fail-on-secret`, `--fail-on-risk`) 지원.
+
+### 라이선스 정책 (개인 무료 · 기업용 웹 저장)
+- **개인·일반 사용자 무료**: 파일 분석, 폴더 점검, PC 점검, 폴더 감시, 해시 무결성 검사, AI 요약, `웹으로 보기`(임시 브라우저 미리보기), `JSON` / `Markdown(.md)` / `TXT` 저장은 라이선스 없이 무료로 사용할 수 있습니다.
+- **기업용 유료 기능 (`저장 → HTML 보고서`)**: 오프라인 HTML 보고서 파일(`.html` / 대용량 분할 웹 내보내기) 영구 저장은 기업용 Ed25519 시리얼 인증(`STATIC-TRIAGE` / `web-export`)이 필요합니다. (`작업 ▾ → 기업용 웹 저장 라이선스` 또는 `licenses\web-export.serial` 자동 활성화)
 
 ### 해시 기준 비교 실패와 복구
 

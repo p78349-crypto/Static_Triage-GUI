@@ -14,3 +14,9 @@ logs/
 .env
 settings.json
 managed_tools/
+.serial_license/
+licenses/
+build/
+dist/
+*.spec
+AGENTS.md*

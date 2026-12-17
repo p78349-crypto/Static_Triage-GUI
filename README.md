@@ -1,4 +1,4 @@
-# Static_Triage-GUI v0.1.0 — 5-Tool Security Inspection Suite
+# Static_Triage-GUI v0.2.0 — 5-Tool Security Inspection Suite
 
 [한국어 (Korean)](./README.ko.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 
@@ -20,6 +20,10 @@ Requires **zero third-party Python packages** or Docker, works offline on low-sp
 - Decepticon's default per-file limit is **64 MiB**. In `Settings · AI`, use the `Decepticon 64 MiB` button to enter a positive MiB limit for a higher-performance PC; the setting is saved. Higher limits can consume substantial memory, slow the PC, or cause analysis to fail. Files over the limit are still hashed and processed by other selected tools, with the analysis marked incomplete. Hashing can be stopped between chunks; Decepticon checks for cancellation between internal stages. The setting also applies to Folder Audit and PC downloads, whose existing per-type 2/15 MiB limits still apply. The CLI uses the default 64 MiB limit.
 - Folder Audit reports read errors and the 1,500-file limit as incomplete and does not use incomplete audits as comparison baselines. Folder Watch processes files found while busy in sequence; failed or user-cancelled files need a manual recheck. PC checks cannot be stopped and report port collection failures explicitly.
 - **Local LLM Auto-Detection**: Auto-discovers installed models via `/v1/models` (Ollama `11434/v1`, `llama-server`, LM Studio) plus CLI exit codes (`--fail-on-secret`, `--fail-on-risk`).
+
+### Licensing (Free for Personal Use · Enterprise HTML Web Export)
+- **Free for Personal Users**: File triage, folder audit, PC audit, folder watch, hash integrity checks, AI summaries, temporary browser preview (`Web View`), and `JSON` / `Markdown (.md)` / `TXT` exports are completely free without a license.
+- **Enterprise Feature (`Save → HTML Report`)**: Saving permanent offline HTML / split web reports (`.html`) requires an Enterprise Ed25519 serial key (`STATIC-TRIAGE` / `web-export`), activated via `Actions ▾ → Enterprise Web Export License` or automatically from `licenses\web-export.serial`.
 
 ### Hash comparison failures and recovery
 
