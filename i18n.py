@@ -43,6 +43,11 @@ PACKS: dict[str, dict[str, str]] = {
         "btn_clear": "초기화",
         "btn_actions": "작업 ▾",
         "btn_ping": "LLM 확인",
+        "static_limit_button": "Decepticon {size} MiB",
+        "static_limit_title": "Decepticon 분석 크기 제한",
+        "static_limit_prompt": "파일당 분석 제한을 MiB 단위의 양의 정수로 입력하세요.\n기본값: 64 MiB\n높게 설정하면 많은 메모리를 사용하여 PC가 느려지거나 분석이 중단될 수 있습니다.",
+        "static_limit_invalid": "저장된 크기 제한이 올바르지 않아 기본값 64 MiB를 사용합니다.",
+        "static_limit_saved": "Decepticon 분석 제한: {size} MiB",
         "btn_fs": "F11",
         "theme_btn": "테마",
         "llm_unknown": "LLM 미확인",
@@ -58,6 +63,20 @@ PACKS: dict[str, dict[str, str]] = {
         "chk_gitignore": ".gitignore 제외",
         "chk_source_only": "소스/설정만 (.exe/.dll 제외)",
         "btn_diff_json": "이전 JSON 비교",
+        "btn_hash": "해시 검사 ▾",
+        "hash_save_file": "파일 SHA-256/SHA-512 기준 저장",
+        "hash_save_folder": "폴더 SHA-256/SHA-512 기준 저장",
+        "hash_compare": "저장한 해시 기준과 비교",
+        "hash_compare_fast": "빠른 비교 (크기·수정시각 기준)",
+        "hash_fast_title": "빠른 비교 안내",
+        "hash_fast_warning": (
+            "크기와 수정시각이 같은 파일은 해시를 다시 계산하지 않습니다.\n"
+            "내용이 바뀌어도 감지하지 못할 수 있습니다.\n\n"
+            "기준을 만든 원래 경로에서만 사용할 수 있습니다. 계속하시겠습니까?"
+        ),
+        "hash_check_external": "외부 제공 해시(SHA-256/512)로 확인",
+        "hash_history": "검사 이력 / 재검사",
+        "hash_cancelled": "해시 검사가 취소되었습니다.",
         "card_fmt": "포맷/아키텍처",
         "card_packer": "패커/엔트로피",
         "card_risk": "종합 위험/탐지",
@@ -136,6 +155,11 @@ PACKS: dict[str, dict[str, str]] = {
         "btn_clear": "Clear",
         "btn_actions": "Actions ▾",
         "btn_ping": "Check LLM",
+        "static_limit_button": "Decepticon {size} MiB",
+        "static_limit_title": "Decepticon analysis size limit",
+        "static_limit_prompt": "Enter a positive per-file limit in MiB.\nDefault: 64 MiB\nHigher limits may use substantial memory, slow the PC, or cause analysis to fail.",
+        "static_limit_invalid": "The saved size limit is invalid; using the default of 64 MiB.",
+        "static_limit_saved": "Decepticon analysis limit: {size} MiB",
         "btn_fs": "F11",
         "theme_btn": "Theme",
         "llm_unknown": "LLM Unknown",
@@ -151,6 +175,21 @@ PACKS: dict[str, dict[str, str]] = {
         "chk_gitignore": "Respect .gitignore",
         "chk_source_only": "Source/Config only",
         "btn_diff_json": "Compare JSON",
+        "btn_hash": "Hash Check ▾",
+        "hash_save_file": "Save file SHA-256/SHA-512 baseline",
+        "hash_save_folder": "Save folder SHA-256/SHA-512 baseline",
+        "hash_compare": "Compare with saved hash baseline",
+        "hash_compare_fast": "Fast comparison (size and modified time)",
+        "hash_fast_title": "Fast comparison",
+        "hash_fast_warning": (
+            "Files with matching size and modification time "
+            "will not be rehashed.\n"
+            "Content changes can go undetected.\n\n"
+            "Only the original baseline path is supported. Continue?"
+        ),
+        "hash_check_external": "Verify file with supplied SHA-256/512",
+        "hash_history": "Check history / Recheck",
+        "hash_cancelled": "Hash check cancelled.",
         "card_fmt": "Format/Arch",
         "card_packer": "Packer/Entropy",
         "card_risk": "Overall Risk",

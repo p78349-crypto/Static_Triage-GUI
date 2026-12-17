@@ -14,6 +14,7 @@ import html
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,16 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
+
+from hash_integrity.fast_compare import (
+    mark_fast_result,
+    reuse_baseline_entry,
+    validate_fast_target,
+)
+from hash_integrity.history import append_history
+from hash_integrity.markdown import comparison_markdown
 
 try:
     import winreg
@@ -74,6 +83,7 @@ ALL_PIPELINE_TOOLS = ("decepticon", "rea", "capa", "floss", "yara")
 HTML_SPLIT_MAX_BYTES = 2 * 1024 * 1024
 HTML_SPLIT_MAX_ITEMS = 300
 SAFE_COPY_MAX_BYTES = 200 * 1024 * 1024
+STATIC_ANALYSIS_MAX_BYTES = 64 * 1024 * 1024
 TRUSTED_HASHES_PATH = _BASE_DIR / "logs" / "trusted_hashes.json"
 RECENT_HISTORY_PATH = _BASE_DIR / "logs" / "recent_history.json"
 _TOOL_REPOSITORY_NAMES = {
@@ -99,6 +109,31 @@ _TOOL_COMMANDS = {
     "yara": ("yara", "yara.exe", "yara"),
 }
 _TOOL_TIMEOUT_SECONDS = 180
+HASH_BASELINE_FORMAT = "static-triage-hash-baseline"
+HASH_BASELINE_VERSION = 4
+HASH_BASELINE_SUPPORTED_VERSIONS = {1, 2, 3, HASH_BASELINE_VERSION}
+HASH_CHECK_HISTORY_PATH = _BASE_DIR / "logs" / "hash_check_history.json"
+HASH_CHECK_HISTORY_LIMIT = 500
+HASH_ALGORITHMS = {
+    "SHA-256": ("sha256", 64),
+    "SHA-512": ("sha512", 128),
+}
+
+
+class AnalysisLimitError(ValueError):
+    """A file exceeds the safe size limit for Decepticon analysis."""
+
+
+def _static_analysis_limit(value: int | None) -> int:
+    limit = STATIC_ANALYSIS_MAX_BYTES if value is None else value
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("Decepticon analysis limit must be a positive number of bytes.")
+    return limit
+
+
+def _static_analysis_limit_text(limit: int) -> str:
+    mib = 1024 * 1024
+    return f"{limit // mib} MiB" if limit % mib == 0 else f"{limit} bytes"
 
 
 def discover_tool_repositories(
@@ -316,31 +351,25 @@ def _run_subprocess_cancellable(
 
     deadline = time.monotonic() + timeout
     while True:
-        if cancel_event.is_set():
+        remaining = deadline - time.monotonic()
+        if cancel_event.is_set() or remaining <= 0:
+            reason = "cancelled" if cancel_event.is_set() else "timeout"
             try:
                 proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            return None, "", "", "cancelled"
-        ret = proc.poll()
-        if ret is not None:
-            stdout, stderr = proc.communicate()
-            return ret, stdout or "", stderr or "", ""
-        if time.monotonic() >= deadline:
+            except OSError:
+                if proc.poll() is None:
+                    raise
             try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            return None, "", "", "timeout"
-        time.sleep(0.1)
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            return None, "", "", reason
+        try:
+            stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+            return proc.returncode, stdout or "", stderr or "", ""
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _execute_extension_tool(
@@ -536,8 +565,10 @@ def run_selected_pipeline(
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     use_safe_copy: bool = True,
+    max_analysis_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Run enabled tools from the 5-tool pipeline in fixed order, recording skipped/cancelled stages."""
+    analysis_limit = _static_analysis_limit(max_analysis_bytes)
     if not target.is_file():
         raise FileNotFoundError(f"Analysis target not found: {target}")
 
@@ -549,11 +580,23 @@ def run_selected_pipeline(
     started = time.perf_counter()
     total_active = len(enabled_set)
     active_step = 0
-    file_size = target.stat().st_size
-    file_sha256 = _sha256_file(target)
+    file_hashes: dict[str, str] = {}
+    try:
+        file_hashes, file_size, file_mtime_ns = _hash_file_digests(
+            target, cancel_event
+        )
+        file_sha256 = file_hashes["SHA-256"]
+        file_sha512 = file_hashes["SHA-512"]
+    except InterruptedError:
+        target_stat = target.stat()
+        file_sha256 = ""
+        file_sha512 = ""
+        file_size = target_stat.st_size
+        file_mtime_ns = target_stat.st_mtime_ns
 
     should_copy = (
-        use_safe_copy
+        not (cancel_event is not None and cancel_event.is_set())
+        and use_safe_copy
         and file_size <= SAFE_COPY_MAX_BYTES
         and target.suffix.lower() not in {".js", ".mjs", ".cjs", ".asar"}
     )
@@ -566,19 +609,29 @@ def run_selected_pipeline(
             temp_ctx = tempfile.TemporaryDirectory(prefix="triage-copy-")
             copied = Path(temp_ctx.name) / target.name
             shutil.copy2(target, copied)
-            work_target = copied
-            analysis_mode = "safe_copy"
         except OSError:
             if temp_ctx is not None:
                 temp_ctx.cleanup()
-                temp_ctx = None
-            work_target = target
-            analysis_mode = "read_only_direct"
+            raise
+        else:
+            try:
+                copied_hashes, copied_size, _ = _hash_file_digests(copied, cancel_event)
+                if copied_hashes != file_hashes or copied_size != file_size:
+                    raise OSError("File changed between hashing and safe copy.")
+            except (OSError, InterruptedError):
+                temp_ctx.cleanup()
+                raise
+            work_target = copied
+            analysis_mode = "safe_copy"
 
     report: dict[str, Any] = {
         "file": str(target),
         "size_bytes": file_size,
+        "mtime_ns": file_mtime_ns,
+        "hash_algorithm": "SHA-256",
+        "hash_algorithms": ["SHA-256", "SHA-512"],
         "sha256": file_sha256,
+        "sha512": file_sha512,
         "analysis_mode": analysis_mode,
     }
     rea_data: dict[str, Any] = {"available": False, "status": "skipped", "reason": "Skipped (disabled in Control Panel)"}
@@ -600,15 +653,32 @@ def run_selected_pipeline(
                 "duration_seconds": 0.0,
                 "summary": "Cancelled by user.",
             })
+        elif file_size > analysis_limit:
+            stages.append({
+                "name": "decepticon",
+                "status": "limited",
+                "duration_seconds": 0.0,
+                "summary": f"Skipped: file exceeds the {_static_analysis_limit_text(analysis_limit)} Decepticon analysis limit.",
+            })
         else:
             active_step += 1
             if progress_callback:
                 progress_callback("decepticon", active_step, total_active)
             stage_started = time.perf_counter()
-            report = analyze_file(work_target)
+            report = analyze_file(
+                work_target,
+                cancel_event=cancel_event,
+                hash_result=(file_sha256, file_size, file_mtime_ns),
+                hash_results=(file_sha256, file_sha512, file_size, file_mtime_ns),
+                max_analysis_bytes=analysis_limit,
+            )
             report["file"] = str(target)
             report["size_bytes"] = file_size
+            report["mtime_ns"] = file_mtime_ns
+            report["hash_algorithm"] = "SHA-256"
+            report["hash_algorithms"] = ["SHA-256", "SHA-512"]
             report["sha256"] = file_sha256
+            report["sha512"] = file_sha512
             report["analysis_mode"] = analysis_mode
             stages.append({
                 "name": "decepticon",
@@ -852,10 +922,17 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         floss_obf = counts.get("decoded", 0) + counts.get("stack", 0) + counts.get("tight", 0)
 
     severity = "low"
+    stages = (report.get("pipeline") or {}).get("stages") or []
+    incomplete = any(
+        stage.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}
+        for stage in stages
+    ) or bool((report.get("pipeline") or {}).get("cancelled"))
     if yara_matches > 0 or (risk_score is not None and risk_score >= 15) or capa_rules >= 15:
         severity = "high"
     elif (risk_score is not None and risk_score >= 5) or capa_rules > 0 or floss_obf > 0:
         severity = "medium"
+    elif incomplete:
+        severity = "unknown"
 
     return {
         "decepticon_ran": decepticon_ran,
@@ -864,6 +941,7 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         "capa_rules": capa_rules,
         "floss_obfuscated": floss_obf,
         "severity": severity,
+        "incomplete": incomplete,
     }
 
 
@@ -1055,12 +1133,18 @@ def build_actionable_guidance(
                 f"  → 쉬운 설명: 정상 코드일 수도 있지만 백신 오탐이나 민감 정보 노출 가능성이 있는 파일들입니다."
             )
             actions.append("2) '폴더 일괄 점검' 탭에서 '주의'로 표시된 파일만 골라 실제 필요한 파일인지 확인하세요.")
-        else:
+        elif not report.get("incomplete"):
             reasons.append(
                 "• [Clean Audit] 시크릿 노출이나 주요 위험 플래그가 발견되지 않았습니다.\n"
                 "  → 쉬운 설명: 현재 점검 기준으로는 배포에 문제가 될 만한 흔적이 보이지 않습니다."
             )
             actions.append("1) 필요 시 '저장' 버튼으로 점검 결과를 보관하고 배포를 진행하세요.")
+        if report.get("incomplete"):
+            reasons.append(
+                f"• [검사 미완료] 읽기·분석 실패 {len(report.get('errors', []))}건"
+                f"{', 검사 개수 제한 도달' if report.get('truncated') else ''}."
+            )
+            actions.append("※ 미검사 항목을 확인하고 재검사하기 전에는 안전하다고 판단하지 마세요.")
         return "\n".join([
             "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
             "1. 왜 탐지되었나요? (원인)",
@@ -1126,7 +1210,7 @@ def build_actionable_guidance(
     rea_summary = report.get("rea") or {}
     signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
     stages = (report.get("pipeline") or {}).get("stages") or []
-    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled"}]
+    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}]
 
     reasons = []
     actions = []
@@ -1151,7 +1235,9 @@ def build_actionable_guidance(
             "• [Unsigned Binary] 유효한 디지털 서명(Authenticode)이 확인되지 않았습니다.\n"
             "  → 쉬운 설명: 누가 만든 파일인지 공식 서명이 없어 출처 확인이 필요합니다."
         )
-    if not reasons:
+    if not reasons and overall["severity"] == "unknown":
+        reasons.append("• [검사 미완료] 일부 분석이 완료되지 않아 안전 여부를 판단할 수 없습니다.")
+    elif not reasons:
         reasons.append(
             "• [Low Static Signal] 현재 실행된 도구 기준에서 뚜렷한 악성 패턴이나 고위험 API 조합이 탐지되지 않았습니다.\n"
             "  → 쉬운 설명: 겉으로 드러난 위험 흔적은 적지만, 출처가 확실한 파일인지 한 번 더 확인하세요."
@@ -1164,6 +1250,8 @@ def build_actionable_guidance(
     elif overall["severity"] == "medium":
         actions.append("1) [실행 보류] 공식 배포처에서 받은 파일이 맞는지 먼저 확인하세요.")
         actions.append("2) [정밀 확인] 백신(Windows Defender 등) 정밀 검사를 돌리거나, '저장'으로 보고서를 보관하세요.")
+    elif overall["severity"] == "unknown":
+        actions.append("1) 검사가 완료되지 않았습니다. 실행을 보류하고 미완료 단계를 확인하세요.")
     else:
         actions.append("1) 현재 지표는 양호하지만, 인터넷에서 방금 받은 파일이라면 출처를 확인한 뒤 실행하세요.")
 
@@ -1212,12 +1300,18 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
                 "  → Plain explanation: These may be normal code or potential false positives/exposures needing review."
             )
             actions.append("2) Review flagged items in the Folder Audit tab to confirm they are expected.")
-        else:
+        elif not report.get("incomplete"):
             reasons.append(
                 "• [Clean Audit] No exposed secrets or major risk flags were found.\n"
                 "  → Plain explanation: No obvious distribution blockers were detected in this scan."
             )
             actions.append("1) Save the audit report if needed before release.")
+        if report.get("incomplete"):
+            reasons.append(
+                f"• [Incomplete audit] {len(report.get('errors', []))} file(s) could not be analyzed"
+                f"{'; file limit reached' if report.get('truncated') else ''}."
+            )
+            actions.append("※ Review unscanned items and rerun before treating this folder as safe.")
         return "\n".join([
             "=== [Recommended Next Steps — Technical + User Guidance] ===",
             "1. Why was this flagged?",
@@ -1283,7 +1377,7 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
     rea_summary = report.get("rea") or {}
     signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
     stages = (report.get("pipeline") or {}).get("stages") or []
-    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled"}]
+    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}]
 
     reasons = []
     actions = []
@@ -1308,7 +1402,9 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
             "• [Unsigned Binary] No valid Authenticode signature detected.\n"
             "  → Plain explanation: Publisher identity is unverified; confirm the download source."
         )
-    if not reasons:
+    if not reasons and overall["severity"] == "unknown":
+        reasons.append("• [Incomplete analysis] Safety cannot be determined because analysis did not complete.")
+    elif not reasons:
         reasons.append(
             "• [Low Static Signal] No strong malicious pattern or high-risk API combination detected.\n"
             "  → Plain explanation: Static indicators look quiet, but always verify unknown sources."
@@ -1321,6 +1417,8 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
     elif overall["severity"] == "medium":
         actions.append("1) [Hold Execution] Confirm the file came from an official, trusted publisher.")
         actions.append("2) [Scan Further] Run an antivirus full scan and save this report for reference.")
+    elif overall["severity"] == "unknown":
+        actions.append("1) Analysis is incomplete. Hold execution and check the incomplete stages.")
     else:
         actions.append("1) Indicators are low-risk, but verify the source before running downloaded files.")
 
@@ -1405,8 +1503,15 @@ def record_recent_history(
     entry = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "file": report.get("file") or report.get("root") or report.get("kind") or "",
+        "hash_algorithm": (
+            "SHA-256 + SHA-512"
+            if report.get("sha512")
+            else report.get("hash_algorithm", "SHA-256" if report.get("sha256") else "")
+        ),
         "sha256": report.get("sha256", ""),
+        "sha512": report.get("sha512", ""),
         "severity": overall.get("severity", ""),
+        "result": report.get("flags") or report.get("baseline_diff") or report.get("kind", ""),
         "report": report,
         "ai_summary": ai_summary,
     }
@@ -1468,15 +1573,39 @@ def _load_reversing_modules():
     return loaded
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def analyze_file(
+    target: Path,
+    min_str_len: int = 5,
+    *,
+    cancel_event: threading.Event | None = None,
+    hash_result: tuple[str, int, int] | None = None,
+    hash_results: tuple[str, str, int, int] | None = None,
+    max_analysis_bytes: int | None = None,
+) -> dict[str, Any]:
+    analysis_limit = _static_analysis_limit(max_analysis_bytes)
+    if hash_results is not None:
+        file_sha256, file_sha512, file_size, mtime_ns = hash_results
+    elif hash_result is None:
+        file_hashes, file_size, mtime_ns = _hash_file_digests(target, cancel_event)
+        file_sha256 = file_hashes["SHA-256"]
+        file_sha512 = file_hashes["SHA-512"]
+    else:
+        file_sha256, file_size, mtime_ns = hash_result
+        file_sha512, sha512_size, sha512_mtime_ns = _hash_file(
+            target, cancel_event, algorithm="SHA-512"
+        )
+        if (file_size, mtime_ns) != (sha512_size, sha512_mtime_ns):
+            raise OSError(f"File changed while it was being hashed: {target}")
+    if file_size > analysis_limit:
+        raise AnalysisLimitError(
+            f"File exceeds the {_static_analysis_limit_text(analysis_limit)} Decepticon analysis limit."
+        )
 
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Static analysis cancelled.")
 
-def analyze_file(target: Path, min_str_len: int = 5) -> dict[str, Any]:
+    check_cancelled()
     mods = _load_reversing_modules()
     binary_mod = mods["binary"]
     packer_mod = mods["packer"]
@@ -1484,8 +1613,11 @@ def analyze_file(target: Path, min_str_len: int = 5) -> dict[str, Any]:
     symbols_mod = mods["symbols"]
 
     info = binary_mod.identify_binary(str(target))
+    check_cancelled()
     packer = packer_mod.detect_packer(str(target))
+    check_cancelled()
     extracted = strings_mod.extract_strings(str(target), min_length=min_str_len)
+    check_cancelled()
     grouped = strings_mod.group_by_category(extracted)
     sym_report = symbols_mod.summarize_symbols([s.text for s in extracted])
 
@@ -1512,8 +1644,12 @@ def analyze_file(target: Path, min_str_len: int = 5) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "file": str(target),
-        "size_bytes": target.stat().st_size,
-        "sha256": _sha256_file(target),
+        "size_bytes": file_size,
+        "mtime_ns": mtime_ns,
+        "hash_algorithm": "SHA-256",
+        "hash_algorithms": ["SHA-256", "SHA-512"],
+        "sha256": file_sha256,
+        "sha512": file_sha512,
         "binary": info.to_dict(),
         "packer": packer.to_dict(),
         "symbols": sym_report.to_dict(),
@@ -1691,14 +1827,21 @@ def audit_directory(
     respect_gitignore: bool = False,
     source_only: bool = False,
     trusted_hashes_path: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    max_analysis_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Scan a distribution folder for pre-release security/exposure posture."""
+    analysis_limit = _static_analysis_limit(max_analysis_bytes)
     rows: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    truncated = False
     skipped_runtime = 0
     gi_patterns = _load_gitignore_patterns(root_dir) if respect_gitignore else []
     trusted_hashes = load_trusted_hashes(trusted_hashes_path)
 
     for path in sorted(root_dir.rglob("*")):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Folder audit cancelled.")
         if not path.is_file():
             continue
         if any(part in AUDIT_SKIP_DIRS for part in path.parts):
@@ -1715,11 +1858,15 @@ def audit_directory(
             skipped_runtime += 1
             continue
         if len(rows) >= max_files:
+            truncated = True
             break
 
         try:
-            rep = analyze_file(path)
-        except OSError:
+            rep = analyze_file(path, cancel_event=cancel_event, max_analysis_bytes=analysis_limit)
+        except InterruptedError:
+            raise
+        except (OSError, AnalysisLimitError) as exc:
+            errors.append({"path": rel_posix, "error": str(exc)})
             continue
 
         ent = rep["packer"].get("entropy", 0.0)
@@ -1762,7 +1909,11 @@ def audit_directory(
                 "is_runtime": is_runtime,
                 "is_binary": is_binary,
                 "size_bytes": rep["size_bytes"],
+                "mtime_ns": rep["mtime_ns"],
+                "hash_algorithm": "SHA-256",
+                "hash_algorithms": ["SHA-256", "SHA-512"],
                 "sha256": rep["sha256"],
+                "sha512": rep["sha512"],
                 "entropy": ent,
                 "risk_score": risk,
                 "secret_count": secret_cnt,
@@ -1779,9 +1930,14 @@ def audit_directory(
     flagged = [r for r in rows if r["flags"] not in (["양호"], ["신뢰 예외"])]
     app_flagged = [r for r in app_items if r["flags"] not in (["양호"], ["신뢰 예외"])]
     return {
+        "hash_algorithm": "SHA-256",
+        "hash_algorithms": ["SHA-256", "SHA-512"],
         "root": str(root_dir),
         "respect_gitignore": respect_gitignore,
         "source_only": source_only,
+        "incomplete": bool(errors or truncated),
+        "truncated": truncated,
+        "errors": errors,
         "scanned_count": len(rows),
         "flagged_count": len(flagged),
         "app_scanned_count": len(app_items),
@@ -1799,6 +1955,8 @@ def diff_folder_audit(current_audit: dict[str, Any], baseline_json_path: Path) -
     """Compare current folder audit against a previously saved JSON report."""
     raw = json.loads(baseline_json_path.read_text(encoding="utf-8"))
     base_report = raw.get("report", raw) if isinstance(raw, dict) else {}
+    if current_audit.get("incomplete") or base_report.get("incomplete"):
+        raise ValueError("Cannot compare incomplete folder audits.")
     base_items_list = base_report.get("items") or base_report.get("app_items") or []
     base_map = {it.get("rel_path"): it for it in base_items_list if it.get("rel_path")}
     cur_map = {it.get("rel_path"): it for it in current_audit.get("items", []) if it.get("rel_path")}
@@ -1851,6 +2009,540 @@ def diff_folder_audit(current_audit: dict[str, Any], baseline_json_path: Path) -
     }
 
 
+def _hash_file(
+    path: Path,
+    cancel_event: threading.Event | None = None,
+    *,
+    algorithm: str = "SHA-256",
+) -> tuple[str, int, int]:
+    if algorithm not in HASH_ALGORITHMS:
+        raise ValueError(f"Unsupported hash algorithm: {algorithm}")
+    hashes, size_bytes, mtime_ns = _hash_file_digests(
+        path, cancel_event, algorithms=(algorithm,)
+    )
+    return hashes[algorithm], size_bytes, mtime_ns
+
+
+def _hash_file_digests(
+    path: Path,
+    cancel_event: threading.Event | None = None,
+    *,
+    algorithms: tuple[str, ...] = ("SHA-256", "SHA-512"),
+) -> tuple[dict[str, str], int, int]:
+    digesters = {}
+    for algorithm in algorithms:
+        hash_spec = HASH_ALGORITHMS.get(algorithm)
+        if hash_spec is None:
+            raise ValueError(f"Unsupported hash algorithm: {algorithm}")
+        digesters[algorithm] = hashlib.new(hash_spec[0])
+    try:
+        with path.open("rb") as handle:
+            before = os.fstat(handle.fileno())
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Hash operation cancelled.")
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                for digest in digesters.values():
+                    digest.update(chunk)
+            after = os.fstat(handle.fileno())
+    except InterruptedError:
+        raise
+    except OSError as exc:
+        raise OSError(f"Could not read file for hashing: {path}: {exc}") from exc
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError(f"File changed while it was being hashed: {path}")
+    return (
+        {algorithm: digest.hexdigest() for algorithm, digest in digesters.items()},
+        after.st_size,
+        after.st_mtime_ns,
+    )
+
+
+def _hash_target_files(
+    target: Path,
+    cancel_event: threading.Event | None = None,
+    *,
+    filters: dict[str, Any] | None = None,
+    cached_files: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    expanded = target.expanduser()
+
+    def _entry(path: Path, rel_path: str) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Hash operation cancelled.")
+        cached = (
+            cached_files.get(rel_path) if cached_files is not None else None
+        )
+        reused = reuse_baseline_entry(path, cached)
+        if reused is not None:
+            return reused
+        hashes, size_bytes, mtime_ns = _hash_file_digests(path, cancel_event)
+        result = {
+            "sha256": hashes["SHA-256"],
+            "sha512": hashes["SHA-512"],
+            "size_bytes": size_bytes,
+            "mtime_ns": mtime_ns,
+        }
+        if cached_files is not None:
+            result["hash_source"] = "computed"
+        return result
+
+    def _is_link(path: Path) -> bool:
+        is_junction = getattr(path, "is_junction", None)
+        return path.is_symlink() or bool(is_junction and is_junction())
+
+    if _is_link(expanded):
+        raise ValueError(f"Symbolic links are not supported: {target}")
+    resolved = expanded.resolve(strict=True)
+    if resolved.is_file():
+        return "file", {".": _entry(resolved, ".")}
+    if not resolved.is_dir():
+        raise ValueError(f"Target is not a regular file or folder: {target}")
+
+    files: dict[str, dict[str, Any]] = {}
+
+    def _raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for current, dirnames, filenames in os.walk(
+        resolved, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Hash operation cancelled.")
+        current_path = Path(current)
+        dirnames.sort(key=str.lower)
+        filenames.sort(key=str.lower)
+        for dirname in dirnames:
+            directory = current_path / dirname
+            if _is_link(directory):
+                raise ValueError(
+                    f"Symbolic links are not supported: {directory}"
+                )
+        for filename in filenames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Hash operation cancelled.")
+            path = current_path / filename
+            rel_path = path.relative_to(resolved).as_posix()
+            if filters:
+                if filters["respect_gitignore"] and _is_gitignored(
+                    rel_path, filters["gitignore_patterns"]
+                ):
+                    continue
+                if (
+                    filters["source_only"]
+                    and path.suffix.lower() not in filters["allowed_extensions"]
+                ):
+                    continue
+            if _is_link(path):
+                raise ValueError(f"Symbolic links are not supported: {path}")
+            files[rel_path] = _entry(path, rel_path)
+    return "folder", files
+
+
+def create_hash_baseline(
+    target: Path,
+    cancel_event: threading.Event | None = None,
+    *,
+    respect_gitignore: bool = False,
+    source_only: bool = False,
+) -> dict[str, Any]:
+    """Create a dual-hash manifest with reproducible folder filters."""
+    resolved = target.expanduser().resolve(strict=True)
+    filters = None
+    if resolved.is_dir():
+        filters = {
+            "respect_gitignore": respect_gitignore,
+            "gitignore_patterns": _load_gitignore_patterns(resolved) if respect_gitignore else [],
+            "source_only": source_only,
+            "allowed_extensions": (
+                sorted(AUDIT_EXTENSIONS - BINARY_EXTENSIONS) if source_only else []
+            ),
+        }
+    target_type, files = _hash_target_files(target, cancel_event, filters=filters)
+    return {
+        "format": HASH_BASELINE_FORMAT,
+        "version": HASH_BASELINE_VERSION,
+        "algorithm": "SHA-256",
+        "algorithms": ["SHA-256", "SHA-512"],
+        "target_type": target_type,
+        "filters": filters,
+        "root": str(resolved),
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "scanned_count": len(files),
+        "files": files,
+    }
+
+
+def load_hash_baseline(baseline_path: Path) -> dict[str, Any]:
+    """Load and validate a hash baseline manifest before comparing it."""
+    try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read hash baseline: {exc}") from exc
+    if not isinstance(baseline, dict):
+        raise ValueError("Invalid hash baseline: expected a JSON object.")
+    if "report" in baseline:
+        baseline = baseline["report"]
+    if not isinstance(baseline, dict):
+        raise ValueError("Invalid hash baseline: report must be a JSON object.")
+    version = baseline.get("version")
+    if (
+        baseline.get("format") != HASH_BASELINE_FORMAT
+        or not isinstance(version, int)
+        or isinstance(version, bool)
+        or version not in HASH_BASELINE_SUPPORTED_VERSIONS
+        or baseline.get("algorithm") != "SHA-256"
+    ):
+        raise ValueError("Unsupported or invalid hash baseline format.")
+    if version >= 3 and baseline.get("algorithms") != ["SHA-256", "SHA-512"]:
+        raise ValueError("Invalid hash baseline algorithms.")
+    if not isinstance(baseline.get("target_type"), str) or baseline["target_type"] not in {
+        "file",
+        "folder",
+    }:
+        raise ValueError("Invalid hash baseline target type.")
+    if version >= 4:
+        filters = baseline.get("filters")
+        if baseline["target_type"] == "file":
+            if filters is not None:
+                raise ValueError("Invalid file baseline filters.")
+        elif (
+            not isinstance(filters, dict)
+            or not isinstance(filters.get("respect_gitignore"), bool)
+            or not isinstance(filters.get("source_only"), bool)
+            or not isinstance(filters.get("gitignore_patterns"), list)
+            or not all(isinstance(item, str) for item in filters["gitignore_patterns"])
+            or not isinstance(filters.get("allowed_extensions"), list)
+            or not all(
+                isinstance(item, str) and item.startswith(".") and item == item.lower()
+                for item in filters["allowed_extensions"]
+            )
+            or (not filters["respect_gitignore"] and bool(filters["gitignore_patterns"]))
+            or (not filters["source_only"] and bool(filters["allowed_extensions"]))
+        ):
+            raise ValueError("Invalid folder baseline filters.")
+    files = baseline.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("Invalid hash baseline: files must be an object.")
+    for rel_path, entry in files.items():
+        if not isinstance(rel_path, str) or not rel_path:
+            raise ValueError("Invalid hash baseline: invalid file path.")
+        if (
+            PurePosixPath(rel_path).is_absolute()
+            or PureWindowsPath(rel_path).is_absolute()
+            or ".." in PurePosixPath(rel_path).parts
+            or ".." in PureWindowsPath(rel_path).parts
+            or not isinstance(entry, dict)
+        ):
+            raise ValueError(f"Invalid hash baseline entry: {rel_path}")
+        sha256 = entry.get("sha256")
+        size_bytes = entry.get("size_bytes")
+        if (
+            not isinstance(sha256, str)
+            or len(sha256) != 64
+            or any(char not in "0123456789abcdef" for char in sha256.lower())
+            or not isinstance(size_bytes, int)
+            or isinstance(size_bytes, bool)
+            or size_bytes < 0
+        ):
+            raise ValueError(f"Invalid hash baseline entry: {rel_path}")
+        entry["sha256"] = sha256.lower()
+        if version >= 3:
+            sha512 = entry.get("sha512")
+            if (
+                not isinstance(sha512, str)
+                or len(sha512) != 128
+                or any(char not in "0123456789abcdef" for char in sha512.lower())
+            ):
+                raise ValueError(f"Invalid hash baseline entry: {rel_path}")
+            entry["sha512"] = sha512.lower()
+        mtime_ns = entry.get("mtime_ns")
+        if mtime_ns is not None and (
+            not isinstance(mtime_ns, int) or isinstance(mtime_ns, bool)
+        ):
+            raise ValueError(f"Invalid hash baseline entry: {rel_path}")
+        if version >= 2 and mtime_ns is None:
+            raise ValueError(f"Invalid hash baseline entry: missing mtime_ns for {rel_path}")
+    if baseline["target_type"] == "file" and set(files) != {"."}:
+        raise ValueError("Invalid single-file hash baseline.")
+    return baseline
+
+
+def compare_hash_baseline(
+    target: Path,
+    baseline_path: Path,
+    cancel_event: threading.Event | None = None,
+    *,
+    fast: bool = False,
+) -> dict[str, Any]:
+    """Compare a file or folder against a saved SHA-256 manifest."""
+    baseline = load_hash_baseline(baseline_path)
+    if fast:
+        validate_fast_target(target, baseline)
+    target_type, current_files = _hash_target_files(
+        target,
+        cancel_event,
+        filters=baseline.get("filters"),
+        cached_files=baseline["files"] if fast else None,
+    )
+    if target_type != baseline["target_type"]:
+        raise ValueError(
+            f"Target type mismatch: baseline is for a "
+            f"{baseline['target_type']}, "
+            f"but the selected target is a {target_type}."
+        )
+    current_snapshot = {
+        "target_type": target_type,
+        "root": str(target.expanduser().resolve()),
+        "filters": baseline.get("filters"),
+        "files": current_files,
+    }
+    result = compare_hash_snapshots(
+        current_snapshot,
+        baseline,
+        baseline_file=str(baseline_path.expanduser().resolve()),
+    )
+    if fast:
+        return mark_fast_result(result, current_files)
+    return result
+
+
+def compare_hash_snapshots(
+    current_snapshot: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    baseline_file: str = "",
+) -> dict[str, Any]:
+    """Compare SHA-256 snapshots and use SHA-512 when present in the baseline."""
+    if current_snapshot.get("target_type") != baseline.get("target_type"):
+        raise ValueError("Current and baseline snapshot target types do not match.")
+    baseline_files = baseline["files"]
+    current_files = current_snapshot["files"]
+    added = sorted(current_files.keys() - baseline_files.keys())
+    removed = sorted(baseline_files.keys() - current_files.keys())
+    added_details = [
+        {"rel_path": rel_path, **current_files[rel_path]} for rel_path in added
+    ]
+    removed_details = [
+        {"rel_path": rel_path, **baseline_files[rel_path]} for rel_path in removed
+    ]
+
+    def _content_changed(rel_path: str) -> bool:
+        baseline_entry = baseline_files[rel_path]
+        current_entry = current_files[rel_path]
+        return (
+            current_entry["sha256"] != baseline_entry["sha256"]
+            or (
+                baseline_entry.get("sha512") is not None
+                and current_entry.get("sha512") != baseline_entry["sha512"]
+            )
+        )
+
+    modified = [
+        {
+            "rel_path": rel_path,
+            "baseline_sha256": baseline_files[rel_path]["sha256"],
+            "current_sha256": current_files[rel_path]["sha256"],
+            "baseline_sha512": baseline_files[rel_path].get("sha512"),
+            "current_sha512": current_files[rel_path].get("sha512"),
+            "baseline_size_bytes": baseline_files[rel_path]["size_bytes"],
+            "current_size_bytes": current_files[rel_path]["size_bytes"],
+            "baseline_mtime_ns": baseline_files[rel_path].get("mtime_ns"),
+            "current_mtime_ns": current_files[rel_path].get("mtime_ns"),
+            "change_type": "content" if _content_changed(rel_path) else "metadata",
+        }
+        for rel_path in sorted(current_files.keys() & baseline_files.keys())
+        if (
+            _content_changed(rel_path)
+            or current_files[rel_path]["size_bytes"] != baseline_files[rel_path]["size_bytes"]
+            or (
+                baseline_files[rel_path].get("mtime_ns") is not None
+                and current_files[rel_path].get("mtime_ns")
+                != baseline_files[rel_path].get("mtime_ns")
+            )
+        )
+    ]
+    unchanged_files = sorted(
+        (current_files.keys() & baseline_files.keys())
+        - {item["rel_path"] for item in modified}
+    )
+    algorithms = (
+        ["SHA-256", "SHA-512"]
+        if "SHA-512" in baseline.get("algorithms", [])
+        or any(entry.get("sha512") for entry in baseline_files.values())
+        else ["SHA-256"]
+    )
+    return {
+        "kind": "file_integrity_comparison",
+        "algorithm": " + ".join(algorithms),
+        "algorithms": algorithms,
+        "filters": baseline.get("filters"),
+        "scope": baseline.get("scope"),
+        "root": current_snapshot.get("root", ""),
+        "baseline_file": baseline_file or baseline.get("root") or "historical snapshot",
+        "scanned_count": len(current_files),
+        "unchanged_count": len(unchanged_files),
+        "unchanged_files": unchanged_files,
+        "files": current_files,
+        "added": added,
+        "added_details": added_details,
+        "modified": modified,
+        "removed": removed,
+        "removed_details": removed_details,
+    }
+
+
+def verify_external_hash(
+    target: Path,
+    expected_hash: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Verify one file against an externally supplied SHA-256 or SHA-512 value."""
+    algorithm, expected = normalize_hash(expected_hash)
+    if target.expanduser().is_symlink():
+        raise ValueError(f"Symbolic links are not supported: {target}")
+    resolved = target.expanduser().resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError("A supplied checksum can only be checked against one file.")
+    hashes, size_bytes, mtime_ns = _hash_file_digests(resolved, cancel_event)
+    current = hashes[algorithm]
+    return {
+        "kind": "file_integrity_external_hash",
+        "algorithm": algorithm,
+        "algorithms": ["SHA-256", "SHA-512"],
+        "root": str(resolved),
+        "expected_hash": expected,
+        "current_hash": current,
+        "sha256": hashes["SHA-256"],
+        "sha512": hashes["SHA-512"],
+        "size_bytes": size_bytes,
+        "mtime_ns": mtime_ns,
+        "matches": current == expected,
+        "scanned_count": 1,
+    }
+
+
+def verify_sha256_file(
+    target: Path,
+    expected_sha256: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible SHA-256-only wrapper for external hash verification."""
+    algorithm, _ = normalize_hash(expected_sha256)
+    if algorithm != "SHA-256":
+        raise ValueError("Expected a 64-character SHA-256 value.")
+    return verify_external_hash(target, expected_sha256, cancel_event)
+
+
+def normalize_hash(value: str) -> tuple[str, str]:
+    """Detect SHA-256 or SHA-512 from a raw value or common checksum line."""
+    matches = re.findall(
+        r"(?i)(?<![0-9a-f])(?:[0-9a-f]{128}|[0-9a-f]{64})(?![0-9a-f])",
+        value.strip(),
+    )
+    if len(matches) != 1:
+        raise ValueError("Enter exactly one 64-character SHA-256 or 128-character SHA-512 hash.")
+    digest = matches[0].lower()
+    algorithm = "SHA-256" if len(digest) == 64 else "SHA-512"
+    return algorithm, digest
+
+
+def normalize_sha256(value: str) -> str:
+    """Accept only a SHA-256 value or common checksum-line format."""
+    algorithm, digest = normalize_hash(value)
+    if algorithm != "SHA-256":
+        raise ValueError("Expected a 64-character SHA-256 hash.")
+    return digest
+
+
+def load_hash_check_history(
+    path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load prior hash checks used for review and rechecking."""
+    target = path or HASH_CHECK_HISTORY_PATH
+    if not target.is_file():
+        return []
+    try:
+        history = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read hash check history: {exc}") from exc
+    if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+        raise ValueError("Invalid hash check history format.")
+    return history[-HASH_CHECK_HISTORY_LIMIT:]
+
+
+def record_hash_check(
+    entry: dict[str, Any],
+    path: Path | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> list[dict[str, Any]]:
+    """Append a hash baseline/check result to the bounded local history log."""
+    target = path or HASH_CHECK_HISTORY_PATH
+    return append_history(
+        entry,
+        target,
+        load_hash_check_history,
+        write_atomic_bytes,
+        HASH_CHECK_HISTORY_LIMIT,
+        cancel_event,
+    )
+
+
+def build_file_hash_history_entry(
+    report: dict[str, Any],
+    operation: str,
+    result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build a recheckable file-history entry only when a valid SHA-256 exists."""
+    digest = report.get("sha256")
+    if not isinstance(digest, str):
+        return None
+    try:
+        algorithm, digest = normalize_hash(digest)
+    except ValueError:
+        return None
+    if algorithm != "SHA-256":
+        return None
+
+    hashes = {"sha256": digest}
+    algorithms = ["SHA-256"]
+    sha512 = report.get("sha512")
+    if sha512:
+        if not isinstance(sha512, str):
+            return None
+        try:
+            sha512_algorithm, sha512 = normalize_hash(sha512)
+        except ValueError:
+            return None
+        if sha512_algorithm != "SHA-512":
+            return None
+        hashes["sha512"] = sha512
+        algorithms.append("SHA-512")
+
+    file_path = Path(str(report.get("file", ""))).resolve()
+    return {
+        "operation": operation,
+        "target_path": str(file_path),
+        "algorithm": " + ".join(algorithms),
+        "algorithms": algorithms,
+        "snapshot": {
+            "target_type": "file",
+            "root": str(file_path),
+            "files": {
+                ".": {
+                    **hashes,
+                    "size_bytes": report.get("size_bytes", 0),
+                    "mtime_ns": report.get("mtime_ns"),
+                }
+            },
+        },
+        "result": result,
+    }
+
+
 def fetch_llm_models(base_url: str, timeout: int = 3) -> tuple[bool, list[str]]:
     """Query OpenAI-compatible /v1/models (Ollama & llama-server) and return (ok, model_ids)."""
     url = base_url.strip().rstrip("/")
@@ -1899,32 +2591,110 @@ def render_markdown_report(
 ) -> str:
     """Render single-file, folder-audit, or PC-audit report as Markdown."""
     lines: list[str] = ["# Static_Triage-GUI Report\n"]
-    if "items" in report:
+    if report.get("kind") == "file_integrity_external_hash":
+        lines.extend(
+            [
+                f"- **File**: `{report.get('root')}`",
+                f"- **Algorithm**: {report.get('algorithm', 'SHA-256')}",
+                f"- **Expected hash**: `{report.get('expected_hash')}`",
+                f"- **Current hash**: `{report.get('current_hash')}`",
+                f"- **SHA-256**: `{report.get('sha256')}`",
+                f"- **SHA-512**: `{report.get('sha512')}`",
+                f"- **Result**: {'MATCH' if report.get('matches') else 'MISMATCH'}",
+            ]
+        )
+    elif report.get("kind") == "file_integrity_baseline":
+        lines.extend(
+            [
+                f"- **Root**: `{report.get('root')}`",
+                f"- **Algorithms**: {' + '.join(report.get('algorithms', ['SHA-256']))}",
+                f"- **Files**: {report.get('scanned_count', 0)}",
+                "\n## SHA-256 + SHA-512 Baseline\n",
+                "| Path | Size | Modified (mtime_ns) | SHA-256 | SHA-512 |",
+                "|---|---:|---:|---|---|",
+            ]
+        )
+        for rel_path, entry in sorted(report.get("files", {}).items()):
+            display_path = Path(str(report.get("root", ""))).name if rel_path == "." else rel_path
+            lines.append(
+                f"| `{display_path}` | {entry.get('size_bytes', 0)} | "
+                f"{entry.get('mtime_ns', '')} | `{entry.get('sha256', '')}` | "
+                f"`{entry.get('sha512', '')}` |"
+            )
+        if report.get("filters") is not None:
+            filters = report["filters"]
+            lines.append(
+                "\n- **Folder filters**: "
+                f".gitignore={'on' if filters['respect_gitignore'] else 'off'}, "
+                f"source/settings only={'on' if filters['source_only'] else 'off'} "
+                "(saved baseline rules)"
+            )
+    elif report.get("kind") == "file_integrity_comparison":
+        lines.extend(comparison_markdown(report))
+    elif "items" in report:
         lines.append(f"- **Root**: `{report.get('root')}`")
+        lines.append(
+            f"- **Hash Algorithms**: {' + '.join(report.get('hash_algorithms', ['SHA-256']))}"
+        )
         lines.append(
             f"- **Scanned**: {report.get('scanned_count', 0)} "
             f"(Flagged: {report.get('flagged_count', 0)}, App: {report.get('app_scanned_count', 0)})\n"
         )
         lines.append("## Flagged / App Items\n")
-        lines.append("| Path | Risk | Secret | Flags |")
-        lines.append("|---|---:|---:|---|")
+        lines.append("| Path | Size (bytes) | Modified (mtime_ns) | SHA-256 | SHA-512 | Risk | Secret | Flags |")
+        lines.append("|---|---:|---:|---|---|---:|---:|---|")
         for it in report.get("app_items") or report.get("items", []):
             flags = ", ".join(it.get("flags", []))
             lines.append(
-                f"| `{it.get('rel_path')}` | {it.get('risk_score', 0)} | {it.get('secret_count', 0)} | {flags} |"
+                f"| `{it.get('rel_path')}` | {it.get('size_bytes', 0)} | "
+                f"{it.get('mtime_ns', '')} | `{it.get('sha256', '')}` | "
+                f"`{it.get('sha512', '')}` | "
+                f"{it.get('risk_score', 0)} | {it.get('secret_count', 0)} | {flags} |"
             )
+        if report.get("errors"):
+            lines.append("\n## Unscanned files\n")
+            for error in report["errors"]:
+                lines.append(f"- `{error['path']}`: {error['error']}")
     elif report.get("kind") == "local_pc_audit":
         lines.append(f"- **Exposed Ports**: {report.get('exposed_ports_count', 0)}")
         lines.append(
             f"- **Startup Entries**: {len(report.get('startup_registry', [])) + len(report.get('startup_files', []))}"
         )
+        downloads = report.get("recent_downloads", [])
+        if downloads:
+            lines.extend(
+                [
+                    "\n## Recent Downloads\n",
+                    "| Path | Size (bytes) | Modified (mtime_ns) | SHA-256 | SHA-512 | Flags |",
+                    "|---|---:|---:|---|---|---|",
+                ]
+            )
+            for item in downloads:
+                lines.append(
+                    f"| `{item.get('path', item.get('name', ''))}` | {item.get('size_bytes', 0)} | "
+                    f"{item.get('mtime_ns', '')} | `{item.get('sha256', '')}` | "
+                    f"`{item.get('sha512', '')}` | "
+                    f"{', '.join(item.get('flags', []))} |"
+                )
     else:
         lines.append(f"- **File**: `{report.get('file')}`")
+        lines.append(f"- **Size**: {report.get('size_bytes', 0)} bytes")
+        lines.append(f"- **Modified (mtime_ns)**: {report.get('mtime_ns', '')}")
+        lines.append(
+            f"- **Hash Algorithms**: {' + '.join(report.get('hash_algorithms', ['SHA-256']))}"
+        )
         lines.append(f"- **SHA-256**: `{report.get('sha256')}`")
+        if report.get("sha512"):
+            lines.append(f"- **SHA-512**: `{report.get('sha512')}`")
         lines.append(f"- **Risk Score**: {report.get('symbols', {}).get('risk_score', 0)}")
-    guidance = build_actionable_guidance(report, lang=lang)
-    lines.append("\n## Recommended Next Steps\n")
-    lines.append(guidance)
+    if report.get("kind") not in {
+        "file_integrity_baseline",
+        "file_integrity_comparison",
+        "file_integrity_external_hash",
+    }:
+        guidance = build_actionable_guidance(report, lang=lang)
+        lines.append("\n## Recommended Next Steps\n")
+        lines.append(guidance)
     if ai_summary:
         lines.append("\n## AI Summary\n")
         lines.append(ai_summary)
@@ -2084,11 +2854,15 @@ def _render_folder_table_html(items: list[dict[str, Any]]) -> str:
         cls = "ok" if it.get("flags") == ["양호"] else "warn"
         rows.append(
             f"<tr class='{cls}'><td><code>{esc(str(it.get('rel_path')))}</code></td>"
+            f"<td>{it.get('size_bytes', 0)}</td><td>{it.get('mtime_ns', '')}</td>"
+            f"<td><code>{esc(str(it.get('sha256', '')))}</code></td>"
+            f"<td><code>{esc(str(it.get('sha512', '')))}</code></td>"
             f"<td>{it.get('risk_score', 0)}</td><td>{it.get('secret_count', 0)}</td>"
             f"<td>{it.get('entropy', 0.0):.3f}</td><td>{flags}</td></tr>"
         )
     return (
-        "<table><thead><tr><th>Path</th><th style='width:56px'>Risk</th>"
+        "<table><thead><tr><th>Path</th><th>Size</th><th>Modified (mtime_ns)</th>"
+        "<th>SHA-256</th><th>SHA-512</th><th style='width:56px'>Risk</th>"
         "<th style='width:58px'>Secret</th><th style='width:70px'>Entropy</th>"
         "<th style='width:220px'>Flags</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
@@ -2103,6 +2877,35 @@ def render_html_report(
 ) -> str:
     """Render a self-contained offline HTML triage report (portrait/landscape/full-width)."""
     esc = html.escape
+    if report.get("kind") in {
+        "file_integrity_baseline",
+        "file_integrity_comparison",
+        "file_integrity_external_hash",
+    }:
+        algorithm_label = " + ".join(
+            report.get("algorithms", [report.get("algorithm", "SHA-256")])
+        )
+        title = f"{algorithm_label} File Integrity"
+        meta = (
+            f"Target: {report.get('root', '-')} | "
+            f"Scanned: {report.get('scanned_count', 0)} | "
+            f"Algorithms: {algorithm_label}"
+        )
+        warning = ""
+        if report.get("comparison_mode") == "fast":
+            warning = (
+                "<h2>Fast comparison — not a full integrity verification</h2>"
+                f"<p>Hashed: {report.get('hashed_count', 0)}; "
+                f"reused without hashing: {report.get('reused_count', 0)}. "
+                "Matching size and modification time do not prove "
+                "file contents are unchanged.</p>"
+            )
+        json_text = json.dumps(report, ensure_ascii=False, indent=2)
+        body = f"{warning}<pre>{esc(json_text)}</pre>"
+        markup = _html_shell(title, meta, body)
+        if markup.encode("utf-8").decode("utf-8") != markup:
+            raise ValueError("HTML UTF-8 검증에 실패했습니다.")
+        return markup
     guidance_block = f"<h2>권장 다음 단계 (전문가 지표 + 일반 사용자 안내)</h2><pre>{esc(build_actionable_guidance(report, lang=lang))}</pre>"
     ai_block = f"<h2>AI 요약</h2><pre>{esc(ai_summary)}</pre>" if ai_summary else ""
     if "items" in report:
@@ -2113,13 +2916,20 @@ def render_html_report(
             f"App: {report.get('app_scanned_count', 0)}"
         )
         items = report.get("app_items") or report.get("items", [])
-        body = f"{guidance_block}{ai_block}<h2>점검 항목 ({len(items)}건)</h2>{_render_folder_table_html(items)}"
+        error_lines = "\n".join(
+            f"{item['path']}: {item['error']}" for item in report.get("errors", [])
+        )
+        error_block = f"<h2>미검사 파일</h2><pre>{esc(error_lines)}</pre>" if error_lines else ""
+        body = f"{guidance_block}{ai_block}{error_block}<h2>점검 항목 ({len(items)}건)</h2>{_render_folder_table_html(items)}"
     else:
         title = f"Triage Report — {report.get('file') or report.get('kind') or 'Report'}"
         overall = compute_overall_triage_summary(report)
         risk_txt = "건너뜀 (-)" if overall["risk_score"] is None else str(overall["risk_score"])
         meta = (
             f"SHA-256: {report.get('sha256', '-')} | "
+            f"SHA-512: {report.get('sha512', '-')} | "
+            f"Size: {report.get('size_bytes', 0)} bytes | "
+            f"Modified (mtime_ns): {report.get('mtime_ns', '-')} | "
             f"Decepticon Risk: {risk_txt} | YARA: {overall['yara_matches']} | "
             f"CAPA: {overall['capa_rules']} | FLOSS Obfuscated: {overall['floss_obfuscated']}"
         )
@@ -2397,7 +3207,7 @@ def _read_listening_ports() -> list[dict[str, Any]]:
     ps_script = (
         "$procs = @{}; "
         "Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $procs[$_.Id] = $_.ProcessName }; "
-        "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | "
+        "Get-NetTCPConnection -State Listen -ErrorAction Stop | "
         "Select-Object LocalAddress, LocalPort, OwningProcess | "
         "ForEach-Object { "
         "[PSCustomObject]@{ address=$_.LocalAddress; port=$_.LocalPort; pid=$_.OwningProcess; process=$procs[$_.OwningProcess] } "
@@ -2413,16 +3223,25 @@ def _read_listening_ports() -> list[dict[str, Any]]:
             timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        raw = proc.stdout.strip()
-        if not raw:
-            return []
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, list) else [parsed]
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f"Could not collect listening ports: {exc}") from exc
+    if proc.returncode != 0:
+        raise OSError(f"Could not collect listening ports: {proc.stderr.strip() or 'PowerShell failed'}")
+    raw = proc.stdout.strip()
+    if not raw:
         return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise OSError(f"Could not parse listening ports: {exc}") from exc
+    result = parsed if isinstance(parsed, list) else [parsed]
+    if any(not isinstance(item, dict) for item in result):
+        raise OSError("Invalid listening port data.")
+    return result
 
 
-def _scan_recent_downloads(limit: int = 12) -> list[dict[str, Any]]:
+def _scan_recent_downloads(limit: int = 12, *, max_analysis_bytes: int | None = None) -> list[dict[str, Any]]:
+    analysis_limit = _static_analysis_limit(max_analysis_bytes)
     dl = Path.home() / "Downloads"
     if not dl.is_dir():
         return []
@@ -2435,21 +3254,28 @@ def _scan_recent_downloads(limit: int = 12) -> list[dict[str, Any]]:
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     out: list[dict[str, Any]] = []
     for p in candidates[:limit]:
-        size = p.stat().st_size
+        file_stat = p.stat()
+        size = file_stat.st_size
         risk = 0
         flags: list[str] = []
-        if p.suffix.lower() in {".vbs", ".ps1", ".bat", ".cmd"} and size <= 2 * 1024 * 1024:
-            rep = analyze_file(p)
+        rep: dict[str, Any] | None = None
+        if p.suffix.lower() in {".vbs", ".ps1", ".bat", ".cmd"} and size <= min(2 * 1024 * 1024, analysis_limit):
+            rep = analyze_file(p, max_analysis_bytes=analysis_limit)
             risk = rep["symbols"].get("risk_score", 0)
             if p.suffix.lower() == ".vbs":
                 flags.append("VBS_주의")
             if rep.get("security_hints"):
                 flags.append(f"보안키워드({len(rep['security_hints'])})")
-        elif p.suffix.lower() in {".exe", ".dll"} and size <= 15 * 1024 * 1024:
-            rep = analyze_file(p)
+        elif p.suffix.lower() in {".exe", ".dll"} and size <= min(15 * 1024 * 1024, analysis_limit):
+            rep = analyze_file(p, max_analysis_bytes=analysis_limit)
             risk = rep["symbols"].get("risk_score", 0)
             if rep["packer"].get("likely_packed"):
                 flags.append("패킹의심")
+        if rep is None:
+            if size > analysis_limit and p.suffix.lower() in {".vbs", ".ps1", ".bat", ".cmd", ".exe", ".dll"}:
+                flags.append(f"미검사 (Decepticon 제한: {_static_analysis_limit_text(analysis_limit)})")
+            else:
+                flags.append("미검사 (파일 형식 또는 크기 제한)")
         if risk > 0:
             flags.append(f"위험API({risk})")
         out.append(
@@ -2457,8 +3283,13 @@ def _scan_recent_downloads(limit: int = 12) -> list[dict[str, Any]]:
                 "name": p.name,
                 "path": str(p),
                 "size_bytes": size,
+                "mtime_ns": rep["mtime_ns"] if rep else file_stat.st_mtime_ns,
+                "hash_algorithm": "SHA-256" if rep else "",
+                "hash_algorithms": ["SHA-256", "SHA-512"] if rep else [],
+                "sha256": rep.get("sha256", "") if rep else "",
+                "sha512": rep.get("sha512", "") if rep else "",
                 "risk_score": risk,
-                "flags": flags if flags else ["정상/대형파일"],
+                "flags": flags if flags else ["양호"],
             }
         )
     return out
@@ -2519,8 +3350,9 @@ def _read_firewall_allow_rules() -> list[dict[str, str]]:
         return []
 
 
-def inspect_local_pc() -> dict[str, Any]:
+def inspect_local_pc(*, max_analysis_bytes: int | None = None) -> dict[str, Any]:
     """Read-only self-inspection of listening ports, startup entries, tasks, firewall, and Downloads."""
+    analysis_limit = _static_analysis_limit(max_analysis_bytes)
     ports = _read_listening_ports()
     exposed_ports = [
         p for p in ports if p.get("address") not in {"127.0.0.1", "::1"}
@@ -2529,9 +3361,11 @@ def inspect_local_pc() -> dict[str, Any]:
     startup_files = _read_startup_folder_entries()
     scheduled_tasks = _read_scheduled_tasks()
     firewall_allow = _read_firewall_allow_rules()
-    downloads = _scan_recent_downloads()
+    downloads = _scan_recent_downloads(max_analysis_bytes=analysis_limit)
     return {
         "kind": "local_pc_audit",
+        "hash_algorithm": "SHA-256",
+        "hash_algorithms": ["SHA-256", "SHA-512"],
         "listening_ports_total": len(ports),
         "exposed_ports_count": len(exposed_ports),
         "exposed_ports": exposed_ports,
@@ -2760,7 +3594,7 @@ def main() -> int:
         return 1
 
     if args.all_tools or args.tools.strip():
-        selected = (
+        selected: list[str] = (
             list(ALL_PIPELINE_TOOLS)
             if args.all_tools
             else [t.strip().lower() for t in args.tools.split(",") if t.strip()]

@@ -15,17 +15,24 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import uuid
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from i18n import SUPPORTED_LANGUAGES, tr
+from hash_integrity.render import comparison_status, format_comparison
 from local_triage import (
     ALL_PIPELINE_TOOLS,
     ANALYSIS_REPOSITORY_NAMES,
+    STATIC_ANALYSIS_MAX_BYTES,
     audit_directory,
+    build_file_hash_history_entry,
     build_actionable_guidance,
+    compare_hash_baseline,
+    compare_hash_snapshots,
     compute_overall_triage_summary,
     configure_analysis_repositories,
+    create_hash_baseline,
     diff_folder_audit,
     diff_pc_baseline,
     discover_tool_executables,
@@ -37,17 +44,22 @@ from local_triage import (
     inspect_local_pc,
     inspect_tool_readiness,
     is_trusted_hash,
+    load_hash_baseline,
+    load_hash_check_history,
     load_recent_history,
+    normalize_hash,
     query_folder_audit_llm,
     query_local_llm,
     query_pc_audit_llm,
     record_recent_history,
+    record_hash_check,
     render_markdown_report,
     run_selected_pipeline,
     save_pc_baseline,
+    verify_external_hash,
     toggle_trusted_hash,
     write_atomic_bytes,
-    _sha256_file,
+    _hash_file_digests,
 )
 from theme import (
     FONT_BOLD,
@@ -85,6 +97,11 @@ class TriageApp:
         self.root = root
         saved = load_settings()
         self.lang = saved.get("lang", "ko")
+        saved_limit = saved.get("decepticon_limit_mib", STATIC_ANALYSIS_MAX_BYTES // (1024 * 1024))
+        invalid_limit = isinstance(saved_limit, bool) or not isinstance(saved_limit, int) or saved_limit < 1
+        self._static_analysis_limit_mib = (
+            STATIC_ANALYSIS_MAX_BYTES // (1024 * 1024) if invalid_limit else saved_limit
+        )
         self.tool_path_vars = {
             name: tk.StringVar(value=saved.get(f"{name}_path", ""))
             for name in ("capa", "floss", "yara")
@@ -138,6 +155,8 @@ class TriageApp:
         self._last_folder_text: str = ""
         self._busy = False
         self._cancel_event: threading.Event | None = None
+        self._active_hash_comparison: threading.Event | None = None
+        self._closing_after_hash = False
         self._paths_visible = False
         self._watch_active = False
         self._watch_dir: Path | None = None
@@ -158,6 +177,7 @@ class TriageApp:
 
         self.root.bind("<F11>", lambda _e: self._toggle_fullscreen())
         self.root.bind("<Escape>", lambda _e: self._exit_fullscreen())
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.tool_readiness_var = tk.StringVar(value="")
         self._refresh_tool_readiness()
@@ -165,15 +185,38 @@ class TriageApp:
         self._build_ui()
         self._apply_theme(self.theme_name, persist=False)
         self._apply_language(self.lang, persist=False)
+        if invalid_limit:
+            _LOG.warning("Invalid saved Decepticon limit: %r", saved_limit)
+            messagebox.showwarning(self._t("static_limit_title"), self._t("static_limit_invalid"))
         _LOG.info("GUI started (theme=%s, lang=%s)", self.theme_name, self.lang)
 
         if initial_file and Path(initial_file).is_file():
-            self.root.after(200, lambda: self.start_analysis(use_llm=True))
+            self.root.after(
+                200,
+                lambda: self.start_analysis(use_llm=True, source="startup_argument"),
+            )
         else:
             self.root.after(200, self.check_llm_health)
 
     def _t(self, key: str) -> str:
         return tr(self.lang, key)
+
+    def _on_close(self) -> None:
+        event = self._active_hash_comparison
+        if event is None:
+            self.root.destroy()
+            return
+        if self._closing_after_hash:
+            return
+        if messagebox.askyesno(
+            "종료 확인",
+            "진행 중인 해시 비교를 중지하고 종료하시겠습니까?\n"
+            "현재 파일 처리와 이력 저장이 끝날 때까지 기다립니다.",
+            parent=self.root,
+        ):
+            self._closing_after_hash = True
+            event.set()
+            self.status_var.set("해시 비교 중지 후 종료 중...")
 
     def _tool_settings(self) -> dict[str, object]:
         settings: dict[str, object] = {
@@ -184,6 +227,7 @@ class TriageApp:
             "tool_search_root": self.tool_search_root_var.get().strip(),
             "llm_url": self.llm_url_var.get().strip(),
             "llm_model": self.model_var.get().strip(),
+            "decepticon_limit_mib": self._static_analysis_limit_mib,
             "tool_enabled": {
                 name: bool(var.get()) for name, var in self.tool_enabled_vars.items()
             },
@@ -362,6 +406,12 @@ class TriageApp:
         self.btn_diff_json.pack(side="left", padx=(0, 12))
         self._buttons_by_parent.append((self.btn_diff_json, "card"))
 
+        self.btn_hash = RoundedButton(
+            p_folder, "", self._show_hash_menu, width=100, height=28, parent_bg=t["card"]
+        )
+        self.btn_hash.pack(side="left", padx=(0, 12))
+        self._buttons_by_parent.append((self.btn_hash, "card"))
+
         self.chk_gi = tk.Checkbutton(
             p_folder, text="", variable=self.respect_gitignore_var,
             bg=t["card"], fg=t["fg"], selectcolor=t["input"],
@@ -444,6 +494,12 @@ class TriageApp:
         self.btn_ping = RoundedButton(p_ai, "", self.check_llm_health, width=88, height=28, parent_bg=t["card"])
         self.btn_ping.pack(side="left")
         self._buttons_by_parent.append((self.btn_ping, "card"))
+
+        self.btn_static_limit = RoundedButton(
+            p_ai, "", self._set_static_analysis_limit, width=160, height=28, parent_bg=t["card"]
+        )
+        self.btn_static_limit.pack(side="left", padx=(8, 0))
+        self._buttons_by_parent.append((self.btn_static_limit, "card"))
 
         p_tools = tk.Frame(cfg, bg=t["card"])
         self._panel_widgets.append((p_tools, "card"))
@@ -822,6 +878,9 @@ class TriageApp:
         self.btn_clear.set_text(self._t("btn_clear"))
         self.btn_actions.set_text(self._t("btn_actions"))
         self.btn_ping.set_text(self._t("btn_ping"))
+        self.btn_static_limit.set_text(
+            self._t("static_limit_button").format(size=self._static_analysis_limit_mib)
+        )
         self.btn_fs.set_text(self._t("btn_fs"))
         self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
         lang_label = dict(SUPPORTED_LANGUAGES).get(lang_code, lang_code)
@@ -836,6 +895,7 @@ class TriageApp:
         self.chk_gi.configure(text=self._t("chk_gitignore"))
         self.chk_src.configure(text=self._t("chk_source_only"))
         self.btn_diff_json.set_text(self._t("btn_diff_json"))
+        self.btn_hash.set_text(self._t("btn_hash"))
         self.btn_toggle_paths.set_text(
             self._t("tool_paths_hide") if self._paths_visible else self._t("tool_paths_show")
         )
@@ -875,6 +935,21 @@ class TriageApp:
         widget.delete("1.0", "end")
         widget.insert("1.0", content)
         widget.configure(state="disabled")
+
+    def _set_static_analysis_limit(self) -> None:
+        value = simpledialog.askinteger(
+            self._t("static_limit_title"),
+            self._t("static_limit_prompt"),
+            initialvalue=self._static_analysis_limit_mib,
+            minvalue=1,
+            parent=self.root,
+        )
+        if value is None:
+            return
+        self._static_analysis_limit_mib = value
+        self.btn_static_limit.set_text(self._t("static_limit_button").format(size=value))
+        self._persist_settings()
+        self.status_var.set(self._t("static_limit_saved").format(size=value))
 
     def _show_model_menu(self) -> None:
         t = self.colors
@@ -1131,18 +1206,32 @@ class TriageApp:
         else:
             messagebox.showerror("불러오기 오류", "지원되지 않는 JSON 형식입니다.")
             return
-        self._restore_report_view(report, ai_summary)
+        self._restore_report_view(report, ai_summary, source_path=Path(selected))
         self.status_var.set(f"저장된 JSON 불러옴: {Path(selected).name}")
 
     def _load_history_entry(self, entry: dict) -> None:
+        if self._hash_comparison_active():
+            messagebox.showinfo(
+                "이력 안내", "해시 비교가 끝난 후 이력을 불러오세요."
+            )
+            return
         report = entry.get("report")
         if not isinstance(report, dict):
             return
         self._restore_report_view(report, str(entry.get("ai_summary") or ""))
         self.status_var.set(f"최근 이력 복원: {Path(str(entry.get('file') or '-')).name}")
 
-    def _restore_report_view(self, report: dict, ai_summary: str) -> None:
-        if "items" in report:
+    def _restore_report_view(
+        self, report: dict, ai_summary: str, *, source_path: Path | None = None
+    ) -> None:
+        kind = report.get("kind")
+        if kind == "file_integrity_baseline" or report.get("format") == "static-triage-hash-baseline":
+            self._render_hash_baseline(report, source_path or Path("(불러온 기준)"))
+        elif kind == "file_integrity_comparison":
+            self._render_hash_comparison(report)
+        elif kind == "file_integrity_external_hash":
+            self._render_external_hash_result(report)
+        elif "items" in report:
             self._render_folder_audit(report, ai_summary)
         elif report.get("kind") == "local_pc_audit":
             self._render_pc_audit(report, ai_summary)
@@ -1233,16 +1322,21 @@ class TriageApp:
             self._llm_count = 0
             self.llm_badge.configure(text=self._t("llm_fail"), bg=t["warn"], fg="#ffffff")
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, cancellable: bool = True) -> None:
         self._busy = busy
         self.btn_folder.set_enabled(not busy)
+        self.btn_hash.set_enabled(not busy)
         self.btn_pc.set_enabled(not busy)
         self.btn_static.set_enabled(not busy)
         self.btn_ai.set_enabled(not busy)
+        if hasattr(self, "btn_ws_copy"):
+            self.btn_ws_copy.set_enabled(not busy)
+        if hasattr(self, "btn_static_limit"):
+            self.btn_static_limit.set_enabled(not busy)
         if hasattr(self, "btn_stop"):
-            self.btn_stop.set_enabled(busy)
+            self.btn_stop.set_enabled(busy and cancellable)
         if hasattr(self, "btn_stop_tools"):
-            self.btn_stop_tools.set_enabled(busy)
+            self.btn_stop_tools.set_enabled(busy and cancellable)
         if hasattr(self, "btn_run_tools"):
             self.btn_run_tools.set_enabled(not busy)
             self.btn_detect_tools.set_enabled(not busy)
@@ -1256,14 +1350,16 @@ class TriageApp:
     def start_pc_audit(self) -> None:
         if self._busy:
             return
-        self._set_busy(True)
+        self._set_busy(True, cancellable=False)
         self.status_var.set("내 PC 읽기 전용 보안 점검 중 (포트 / 시작프로그램 / Downloads)...")
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
+        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
 
         def _worker() -> None:
             try:
-                pc_audit = inspect_local_pc()
+                pc_audit = inspect_local_pc(max_analysis_bytes=analysis_limit)
+                self._record_pc_audit_history(pc_audit)
                 ai_summary = ""
                 if llm_url and self._llm_ok and model:
                     self.root.after(
@@ -1276,6 +1372,50 @@ class TriageApp:
                 self.root.after(0, lambda e=exc: self._on_error(str(e)))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _record_pc_audit_history(self, pc_audit: dict) -> None:
+        downloads = pc_audit.get("recent_downloads", [])
+        hashes = [
+            {
+                "path": item.get("path", ""),
+                "sha256": item.get("sha256", ""),
+                "sha512": item.get("sha512", ""),
+                "size_bytes": item.get("size_bytes"),
+                "mtime_ns": item.get("mtime_ns"),
+                "result": item.get("flags", []),
+            }
+            for item in downloads
+            if item.get("sha256") and item.get("sha512")
+        ]
+        diff = diff_pc_baseline(pc_audit)
+        try:
+            record_hash_check({
+                "operation": "pc_audit",
+                "target_path": "local_pc",
+                "algorithm": "SHA-256 + SHA-512",
+                "algorithms": ["SHA-256", "SHA-512"],
+                "hashes": hashes,
+                "result": {
+                    "exposed_ports_count": pc_audit.get("exposed_ports_count", 0),
+                    "downloads_scanned": len(downloads),
+                    "downloads_hashed": len(hashes),
+                    "has_baseline": diff.get("has_baseline", False),
+                    "new_exposed_ports": len(diff.get("new_exposed_ports", [])),
+                    "new_startup_entries": (
+                        len(diff.get("new_startup_registry", []))
+                        + len(diff.get("new_startup_files", []))
+                    ),
+                },
+            })
+        except OSError as exc:
+            self.root.after(0, lambda e=exc: self._notify_hash_history_error(e))
+
+    def _notify_hash_history_error(self, error: OSError) -> None:
+        _LOG.error("Could not save hash check history: %s", error)
+        messagebox.showwarning(
+            "검사 이력 저장 오류",
+            f"검사 결과는 완료되었지만 이력 파일을 저장하지 못했습니다:\n{error}",
+        )
 
     def _render_pc_audit(self, pc_audit: dict, ai_summary: str = "") -> None:
         self._last_report = pc_audit
@@ -1334,6 +1474,10 @@ class TriageApp:
             lines.append(
                 f"  {', '.join(d['flags']):<22} risk={d['risk_score']:<3} {d['size_bytes']:>10}B  {d['name']}"
             )
+            if d.get("sha256"):
+                lines.append(f"      SHA-256: {d['sha256']}")
+                if d.get("sha512"):
+                    lines.append(f"      SHA-512: {d['sha512']}")
 
         lines.append("\n=== [4] 서드파티 예약 작업 (Task Scheduler) ===")
         for t in pc_audit.get("scheduled_tasks", []):
@@ -1357,10 +1501,13 @@ class TriageApp:
         self.status_var.set(
             f"내 PC 점검 완료: 외부 포트 {pc_audit['exposed_ports_count']}개, 시작항목 {len(pc_audit['startup_registry']) + len(pc_audit['startup_files'])}개"
         )
+        self._cancel_event = None
         self._set_busy(False)
         self.check_llm_health()
 
     def copy_to_decepticon_workspace(self) -> None:
+        if self._busy:
+            return
         raw_path = self.file_var.get().strip().strip('"')
         if not raw_path:
             messagebox.showwarning("안내", "먼저 대상 파일을 선택하세요.")
@@ -1370,14 +1517,236 @@ class TriageApp:
             messagebox.showerror("오류", f"파일을 찾을 수 없습니다:\n{src}")
             return
         ws = Path.home() / ".decepticon" / "workspace"
-        ws.mkdir(parents=True, exist_ok=True)
         dst = ws / src.name
-        shutil.copy2(src, dst)
-        self.status_var.set(f"워크스페이스 복사 완료: {dst}")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._set_busy(True)
+        self.status_var.set(f"워크스페이스로 복사 및 SHA-256/SHA-512 확인 중: {src.name} ...")
+
+        def _worker() -> None:
+            temporary: Path | None = None
+            try:
+                ws.mkdir(parents=True, exist_ok=True)
+                source_hashes, source_size, source_mtime = _hash_file_digests(
+                    src, cancel_event
+                )
+                source_sha256 = source_hashes["SHA-256"]
+                source_sha512 = source_hashes["SHA-512"]
+                temporary = ws / f".{dst.name}.copying-{threading.get_ident()}"
+                with src.open("rb") as source, temporary.open("wb") as target:
+                    while True:
+                        if cancel_event.is_set():
+                            raise InterruptedError("Workspace copy cancelled.")
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                shutil.copystat(src, temporary)
+                if cancel_event.is_set():
+                    raise InterruptedError("Workspace copy cancelled.")
+                os.replace(temporary, dst)
+                temporary = None
+                copied_hashes, copied_size, copied_mtime = _hash_file_digests(
+                    dst, cancel_event
+                )
+                copied_sha256 = copied_hashes["SHA-256"]
+                copied_sha512 = copied_hashes["SHA-512"]
+
+                prior_check: dict | None = None
+                report = self._last_report or {}
+                report_path = report.get("file") or (
+                    report.get("root")
+                    if report.get("kind") in {
+                        "file_integrity_baseline",
+                        "file_integrity_comparison",
+                        "file_integrity_external_hash",
+                    }
+                    else ""
+                )
+                if report_path and Path(str(report_path)).resolve() == src.resolve():
+                    if report.get("kind") == "file_integrity_external_hash":
+                        prior_check = {
+                            "kind": report["kind"],
+                            "algorithm": report.get("algorithm"),
+                            "expected_hash": report.get("expected_hash"),
+                            "sha256": report.get("sha256"),
+                            "sha512": report.get("sha512"),
+                            "matches": report.get("matches"),
+                        }
+                    elif report.get("kind") == "file_integrity_baseline":
+                        prior_check = {
+                            "kind": report["kind"],
+                            "algorithm": " + ".join(
+                                report.get("algorithms", ["SHA-256"])
+                            ),
+                            "baseline_sha256": (report.get("files") or {}).get(".", {}).get("sha256"),
+                            "baseline_sha512": (report.get("files") or {}).get(".", {}).get("sha512"),
+                        }
+                    elif report.get("kind") == "file_integrity_comparison":
+                        prior_check = {
+                            "kind": report["kind"],
+                            "algorithm": report.get("algorithm", "SHA-256"),
+                            "modified": report.get("modified", []),
+                        }
+                    else:
+                        prior_check = {
+                            "kind": "file_triage",
+                            "algorithm": " + ".join(
+                                report.get("hash_algorithms", ["SHA-256"])
+                            ),
+                            "sha256": report.get("sha256", ""),
+                            "sha512": report.get("sha512", ""),
+                            "severity": compute_overall_triage_summary(report)["severity"],
+                        }
+                if prior_check is None and report.get("root") and (
+                    "items" in report or isinstance(report.get("files"), dict)
+                ):
+                    try:
+                        report_root = Path(str(report["root"])).resolve()
+                        relative_path = src.resolve().relative_to(report_root).as_posix()
+                    except (OSError, ValueError):
+                        relative_path = ""
+                    if relative_path:
+                        report_item = next(
+                            (
+                                item
+                                for item in report.get("items", [])
+                                if str(item.get("rel_path", "")).replace("\\", "/")
+                                == relative_path
+                            ),
+                            None,
+                        )
+                        snapshot_item = (report.get("files") or {}).get(relative_path)
+                        item = report_item or snapshot_item
+                        if item:
+                            prior_hash = item.get("sha256", "")
+                            prior_sha512 = item.get("sha512", "")
+                            prior_check = {
+                                "kind": report.get("kind", "folder_audit"),
+                                "algorithm": " + ".join(
+                                    report.get(
+                                        "hash_algorithms",
+                                        ["SHA-256", "SHA-512"],
+                                    )
+                                ),
+                                "sha256": prior_hash,
+                                "sha512": prior_sha512,
+                                "matches_copied_file": (
+                                    prior_hash == copied_sha256
+                                    and (
+                                        not prior_sha512
+                                        or prior_sha512 == copied_sha512
+                                    )
+                                ),
+                                "result": item.get("flags")
+                                or next(
+                                    (
+                                        change.get("change_type", "content_changed")
+                                        for change in report.get("modified", [])
+                                        if str(change.get("rel_path", "")).replace("\\", "/")
+                                        == relative_path
+                                    ),
+                                    "same"
+                                    if prior_hash == copied_sha256
+                                    and (
+                                        not prior_sha512
+                                        or prior_sha512 == copied_sha512
+                                    )
+                                    else "changed",
+                                ),
+                            }
+
+                metadata = {
+                    "operation": "workspace_copy",
+                    "source_path": str(src.resolve()),
+                    "copied_path": str(dst.resolve()),
+                    "algorithm": "SHA-256 + SHA-512",
+                    "algorithms": ["SHA-256", "SHA-512"],
+                    "source_sha256": source_sha256,
+                    "source_sha512": source_sha512,
+                    "copied_sha256": copied_sha256,
+                    "copied_sha512": copied_sha512,
+                    "source_size_bytes": source_size,
+                    "copied_size_bytes": copied_size,
+                    "source_mtime_ns": source_mtime,
+                    "copied_mtime_ns": copied_mtime,
+                    "copy_matches_source": (
+                        source_sha256 == copied_sha256
+                        and source_sha512 == copied_sha512
+                    ),
+                    "prior_check": prior_check,
+                }
+                sidecar = dst.with_name(f"{dst.name}.integrity.json")
+                write_atomic_bytes(
+                    sidecar,
+                    json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+                record_hash_check({
+                    "operation": "workspace_copy",
+                    "target_path": str(src.resolve()),
+                    "algorithm": "SHA-256 + SHA-512",
+                    "algorithms": ["SHA-256", "SHA-512"],
+                    "sha256": copied_sha256,
+                    "sha512": copied_sha512,
+                    "snapshot": {
+                        "target_type": "file",
+                        "root": str(src.resolve()),
+                        "files": {
+                            ".": {
+                                "sha256": copied_sha256,
+                                "sha512": copied_sha512,
+                                "size_bytes": copied_size,
+                                "mtime_ns": copied_mtime,
+                            }
+                        },
+                    },
+                    "result": {
+                        "copy_matches_source": (
+                            source_sha256 == copied_sha256
+                            and source_sha512 == copied_sha512
+                        ),
+                        "prior_check": prior_check,
+                    },
+                })
+                self.root.after(
+                    0,
+                    lambda: self._finish_workspace_copy(
+                        dst,
+                        sidecar,
+                        source_sha256 == copied_sha256
+                        and source_sha512 == copied_sha512,
+                    ),
+                )
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError as exc:
+                        _LOG.warning("Could not remove interrupted workspace copy %s: %s", temporary, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_workspace_copy(
+        self,
+        target: Path,
+        sidecar: Path,
+        matches: bool,
+    ) -> None:
+        self._cancel_event = None
+        self._set_busy(False)
+        result = "SHA-256 일치" if matches else "SHA-256 불일치"
+        self.status_var.set(f"워크스페이스 복사 완료: {target.name} ({result})")
         messagebox.showinfo(
             "워크스페이스 복사 완료",
-            f"Decepticon 본체 CLI에서 바로 분석할 수 있도록 복사했습니다:\n{dst}\n\n"
-            f"CLI 입력 예시:\n/workspace/{src.name} 를 reverser와 REA(Ghidra)로 분석해줘",
+            f"Decepticon 워크스페이스로 복사했습니다:\n{target}\n\n"
+            f"무결성 결과: {result}\n기록 파일: {sidecar}\n\n"
+            f"CLI 입력 예시:\n/workspace/{target.name} 를 reverser와 REA(Ghidra)로 분석해줘",
         )
 
     def save_current_pc_baseline(self) -> None:
@@ -1389,12 +1758,13 @@ class TriageApp:
             messagebox.showinfo("기준선 저장", f"현재 PC 상태를 기준선으로 저장했습니다.\n{out}")
             return
 
-        self._set_busy(True)
+        self._set_busy(True, cancellable=False)
         self.status_var.set("현재 PC 상태를 기준선으로 수집 중...")
+        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
 
         def _worker() -> None:
             try:
-                pc = inspect_local_pc()
+                pc = inspect_local_pc(max_analysis_bytes=analysis_limit)
                 out = save_pc_baseline(pc)
                 self.root.after(0, lambda: self._on_baseline_saved(out))
             except Exception as exc:  # noqa: BLE001
@@ -1454,30 +1824,55 @@ class TriageApp:
             current = []
 
         new_files = [p for p in current if str(p) not in self._watch_seen]
-        for p in new_files:
-            self._watch_seen.add(str(p))
-
         if new_files and not self._busy:
             target = new_files[0]
-            try:
-                if is_trusted_hash(_sha256_file(target)):
-                    self.status_var.set(f"[폴더 감시] 신뢰 예외 파일 건너뜀: {target.name}")
-                    if self._watch_active:
-                        self.root.after(3000, self._poll_watch_dir)
-                    return
-            except OSError:
-                pass
-            self.file_var.set(str(target))
-            self.status_var.set(f"[폴더 감시] 새 파일 감지 -> 자동 분석: {target.name}")
-            use_ai = bool(
-                self._llm_ok
-                and self.llm_url_var.get().strip()
-                and self.model_var.get().strip()
-            )
-            self.start_analysis(use_llm=use_ai)
+            self._watch_seen.add(str(target))
+            self._check_watched_target(target)
 
         if self._watch_active:
             self.root.after(3000, self._poll_watch_dir)
+
+    def _check_watched_target(self, target: Path) -> None:
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._set_busy(True)
+        self.status_var.set(f"[폴더 감시] 파일 확인 중: {target.name}")
+
+        def _worker() -> None:
+            try:
+                hashes, _, _ = _hash_file_digests(target, cancel_event)
+                sha256 = hashes["SHA-256"]
+                trusted = is_trusted_hash(sha256)
+                self.root.after(
+                    0,
+                    lambda: self._continue_watched_target(target, trusted),
+                )
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._watch_target_error(target, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _watch_target_error(self, target: Path, error: Exception) -> None:
+        self._on_error(f"감시 파일 검사 실패: {target}\n{error}\n파일을 수동으로 다시 검사해 주세요.")
+
+    def _continue_watched_target(self, target: Path, trusted: bool) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            self._finish_hash_cancelled()
+            return
+        self._cancel_event = None
+        self._set_busy(False)
+        if trusted:
+            self.status_var.set(f"[폴더 감시] 신뢰 예외 파일 건너뜀: {target.name}")
+            return
+        self.file_var.set(str(target))
+        use_ai = bool(
+            self._llm_ok
+            and self.llm_url_var.get().strip()
+            and self.model_var.get().strip()
+        )
+        self.start_analysis(use_llm=use_ai, source="folder_watch")
 
     def start_folder_audit(self) -> None:
         if self._busy:
@@ -1488,10 +1883,13 @@ class TriageApp:
         root_dir = Path(folder)
         self._set_busy(True)
         self.status_var.set(f"폴더 일괄 점검 중: {root_dir} ...")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
         respect_gi = self.respect_gitignore_var.get()
         source_only = self.source_only_var.get()
+        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
 
         def _worker() -> None:
             try:
@@ -1499,7 +1897,10 @@ class TriageApp:
                     root_dir,
                     respect_gitignore=respect_gi,
                     source_only=source_only,
+                    cancel_event=cancel_event,
+                    max_analysis_bytes=analysis_limit,
                 )
+                self._record_folder_audit_history(audit)
                 ai_summary = ""
                 if llm_url:
                     self.root.after(
@@ -1508,6 +1909,8 @@ class TriageApp:
                     )
                     ai_summary = query_folder_audit_llm(audit, base_url=llm_url, model=model)
                 self.root.after(0, lambda: self._render_folder_audit(audit, ai_summary))
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self._on_error(str(e)))
 
@@ -1564,6 +1967,13 @@ class TriageApp:
                 f"{flag_str:<40} {item['entropy']:>8.3f} {item['risk_score']:>4} {item['size_bytes']:>10}  {item['rel_path']}"
             )
 
+        if audit.get("incomplete"):
+            lines.append("\n=== 검사 미완료 ===")
+            if audit.get("truncated"):
+                lines.append("검사 파일 수 제한에 도달했습니다.")
+            for error in audit.get("errors", []):
+                lines.append(f"미검사: {error['path']} — {error['error']}")
+
         self._last_folder_text = "\n".join(lines)
         self._set_text(
             self.txt_ai,
@@ -1575,10 +1985,56 @@ class TriageApp:
         self._set_text(self.txt_json, json.dumps(audit, ensure_ascii=False, indent=2))
         self.notebook.select(self.txt_folder.master)
         self.status_var.set(
-            f"폴더 점검 완료: 앱 {len(app_items)}개(주의 {audit.get('app_flagged_count', 0)}) / 전체 {audit['scanned_count']}개"
+            f"폴더 점검 {'미완료' if audit.get('incomplete') else '완료'}: "
+            f"앱 {len(app_items)}개(주의 {audit.get('app_flagged_count', 0)}) / 전체 {audit['scanned_count']}개"
         )
+        self._cancel_event = None
         self._set_busy(False)
         self.check_llm_health()
+
+    def _record_folder_audit_history(self, audit: dict) -> None:
+        files = {
+            Path(item["rel_path"]).as_posix(): {
+                "sha256": item["sha256"],
+                "sha512": item["sha512"],
+                "size_bytes": item["size_bytes"],
+                "mtime_ns": item.get("mtime_ns"),
+            }
+            for item in audit.get("items", [])
+            if item.get("rel_path") and item.get("sha256") and item.get("sha512")
+        }
+        try:
+            record_hash_check({
+                "operation": "folder_audit",
+                "target_path": str(Path(audit["root"]).resolve()),
+                "algorithm": " + ".join(
+                    audit.get("hash_algorithms", ["SHA-256", "SHA-512"])
+                ),
+                "algorithms": audit.get("hash_algorithms", ["SHA-256", "SHA-512"]),
+                "snapshot": None if audit.get("incomplete") else {
+                    "target_type": "folder",
+                    "root": str(Path(audit["root"]).resolve()),
+                    "algorithms": audit.get("hash_algorithms", ["SHA-256", "SHA-512"]),
+                    "scope": "folder_audit",
+                    "respect_gitignore": audit.get("respect_gitignore", False),
+                    "source_only": audit.get("source_only", False),
+                    "files": files,
+                },
+                "file_results": {
+                    Path(item["rel_path"]).as_posix(): item.get("flags", [])
+                    for item in audit.get("items", [])
+                    if item.get("rel_path")
+                },
+                "result": {
+                    "scanned_count": audit.get("scanned_count", 0),
+                    "flagged_count": audit.get("flagged_count", 0),
+                    "incomplete": audit.get("incomplete", False),
+                    "truncated": audit.get("truncated", False),
+                    "errors": audit.get("errors", []),
+                },
+            })
+        except OSError as exc:
+            self.root.after(0, lambda e=exc: self._notify_hash_history_error(e))
 
     def compare_folder_baseline(self) -> None:
         if not isinstance(self._last_report, dict) or "items" not in self._last_report:
@@ -1627,7 +2083,663 @@ class TriageApp:
             f"JSON 비교 완료: 신규 {len(diff['new_flagged'])} / 해결 {len(diff['resolved'])} / 변화 {len(diff['changed'])}"
         )
 
-    def start_analysis(self, *, use_llm: bool) -> None:
+    def _show_hash_menu(self) -> None:
+        t = self.colors
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=t["panel"],
+            fg=t["fg"],
+            activebackground=t["accent"],
+            activeforeground=t["accent_fg"],
+            font=FONT_UI,
+        )
+        menu.add_command(label=self._t("hash_save_file"), command=self.save_file_hash_baseline)
+        menu.add_command(label=self._t("hash_save_folder"), command=self.save_folder_hash_baseline)
+        menu.add_separator()
+        menu.add_command(label=self._t("hash_compare"), command=self.compare_hash_baseline)
+        menu.add_command(
+            label=self._t("hash_compare_fast"),
+            command=lambda: self.compare_hash_baseline(fast=True),
+        )
+        menu.add_command(label=self._t("hash_check_external"), command=self.verify_external_hash)
+        menu.add_separator()
+        menu.add_command(label=self._t("hash_history"), command=self.show_hash_history)
+        menu.tk_popup(
+            self.btn_hash.winfo_rootx(),
+            self.btn_hash.winfo_rooty() + self.btn_hash.winfo_height(),
+        )
+
+    def save_file_hash_baseline(self) -> None:
+        selected = filedialog.askopenfilename(title="SHA-256/SHA-512 기준을 저장할 파일 선택")
+        if selected:
+            self._save_hash_baseline(Path(selected))
+
+    def save_folder_hash_baseline(self) -> None:
+        selected = filedialog.askdirectory(title="SHA-256/SHA-512 기준을 저장할 폴더 선택")
+        if selected:
+            self._save_hash_baseline(Path(selected))
+
+    def _save_hash_baseline(self, target: Path) -> None:
+        initial_name = f"sha256_sha512_baseline_{target.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        selected = filedialog.asksaveasfilename(
+            title="SHA-256/SHA-512 기준 파일 저장",
+            initialdir=str(target.parent),
+            initialfile=initial_name,
+            defaultextension=".json",
+            filetypes=[("JSON 파일", "*.json"), ("모든 파일", "*.*")],
+        )
+        if not selected:
+            return
+        output = Path(selected)
+        resolved_output = output.resolve()
+        resolved_target = target.resolve()
+        if resolved_output == resolved_target or (
+            target.is_dir() and resolved_target in resolved_output.parents
+        ):
+            messagebox.showerror(
+                "저장 오류",
+                "기준 JSON은 검사 대상 파일과 같거나 검사 대상 폴더 안에 저장할 수 없습니다.",
+            )
+            return
+
+        self._set_busy(True)
+        self.status_var.set(f"SHA-256/SHA-512 기준 생성 중: {target} ...")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        respect_gitignore = bool(self.respect_gitignore_var.get()) if target.is_dir() else False
+        source_only = bool(self.source_only_var.get()) if target.is_dir() else False
+
+        def _worker() -> None:
+            try:
+                baseline = create_hash_baseline(
+                    target,
+                    cancel_event,
+                    respect_gitignore=respect_gitignore,
+                    source_only=source_only,
+                )
+                write_atomic_bytes(
+                    output,
+                    json.dumps(baseline, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+                record_hash_check({
+                    "operation": "baseline_created",
+                    "target_path": str(target.resolve()),
+                    "baseline_path": str(output.resolve()),
+                    "algorithm": " + ".join(baseline["algorithms"]),
+                    "algorithms": baseline["algorithms"],
+                    "scanned_count": baseline["scanned_count"],
+                })
+                self.root.after(0, lambda: self._render_hash_baseline(baseline, output))
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_hash_baseline(self, baseline: dict, output: Path) -> None:
+        report = {**baseline, "kind": "file_integrity_baseline"}
+        algorithms = baseline.get("algorithms", ["SHA-256"])
+        algorithm_text = " + ".join(algorithms)
+        lines = [
+            f"=== {algorithm_text} 기준 ===",
+            f"대상: {baseline['root']}",
+            f"종류: {'파일' if baseline['target_type'] == 'file' else '폴더'}",
+            f"알고리즘: {algorithm_text}",
+            f"검사 파일: {baseline['scanned_count']}개",
+            f"기준 파일: {output}",
+        ]
+        filters = baseline.get("filters")
+        if baseline["target_type"] == "folder" and filters is not None:
+            lines.append(
+                f"필터: .gitignore {'적용' if filters['respect_gitignore'] else '미적용'} / "
+                f"소스·설정만 {'적용' if filters['source_only'] else '미적용'} "
+                "(기준 저장 당시 규칙 사용)"
+            )
+        if baseline["target_type"] == "file":
+            entry = baseline["files"]["."]
+            lines.extend(
+                [
+                    f"크기: {entry['size_bytes']} bytes",
+                    f"수정시각(ns): {entry.get('mtime_ns', '-')}",
+                    f"SHA-256: {entry['sha256']}",
+                ]
+            )
+            if entry.get("sha512"):
+                lines.append(f"SHA-512: {entry['sha512']}")
+        self._last_report = report
+        self._last_ai_text = ""
+        self._last_folder_text = "\n".join(lines)
+        self._set_text(self.txt_folder, self._last_folder_text)
+        self._set_text(self.txt_json, json.dumps(report, ensure_ascii=False, indent=2))
+        self.notebook.select(self.txt_folder.master)
+        self.status_var.set(
+            f"{algorithm_text} 기준 표시: {baseline['scanned_count']}개 파일"
+        )
+        self._cancel_event = None
+        self._set_busy(False)
+
+    def compare_hash_baseline(self, *, fast: bool = False) -> None:
+        if fast and not messagebox.askyesno(
+            self._t("hash_fast_title"),
+            self._t("hash_fast_warning"),
+            parent=self.root,
+        ):
+            return
+        baseline_path = filedialog.askopenfilename(
+            title="기준 JSON 선택 (없으면 먼저 해시 기준 저장)",
+            filetypes=[("JSON 파일", "*.json"), ("모든 파일", "*.*")],
+        )
+        if not baseline_path:
+            return
+        try:
+            baseline = load_hash_baseline(Path(baseline_path))
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("기준 파일 오류", str(exc))
+            return
+
+        if baseline["target_type"] == "file":
+            selected = filedialog.askopenfilename(title="비교할 현재 파일 선택")
+        else:
+            selected = filedialog.askdirectory(title="비교할 현재 폴더 선택")
+        if not selected:
+            return
+
+        target = Path(selected)
+        self._start_hash_baseline_comparison(
+            target, Path(baseline_path), fast=fast
+        )
+
+    def _start_hash_baseline_comparison(
+        self,
+        target: Path,
+        baseline_path: Path,
+        recheck_of: str = "",
+        *,
+        fast: bool = False,
+    ) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        kind = "빠른 비교" if fast else "전체 해시 비교"
+        self.status_var.set(f"{kind} 중: {target} ...")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._active_hash_comparison = cancel_event
+        self.btn_clear.set_enabled(False)
+        self.btn_save.set_enabled(False)
+        self.btn_actions.set_enabled(False)
+        operation_id = uuid.uuid4().hex
+
+        def _worker() -> None:
+            try:
+                report = compare_hash_baseline(
+                    target,
+                    baseline_path,
+                    cancel_event,
+                    fast=fast,
+                )
+                if cancel_event.is_set():
+                    raise InterruptedError("Hash comparison cancelled.")
+                history_entry = {
+                    "operation": "baseline_compare",
+                    "operation_id": operation_id,
+                    "target_path": str(target.resolve()),
+                    "baseline_path": str(baseline_path.resolve()),
+                    "algorithm": report["algorithm"],
+                    "result": {
+                        "modified": len(report["modified"]),
+                        "added": len(report["added"]),
+                        "removed": len(report["removed"]),
+                        "unchanged": report["unchanged_count"],
+                        "mode": "fast" if fast else "full",
+                        "reused": report.get("reused_count", 0),
+                    },
+                }
+                if recheck_of:
+                    history_entry["recheck_of"] = recheck_of
+                try:
+                    record_hash_check(history_entry, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"이력 저장 확인 실패 (작업 ID: {operation_id}). "
+                        "재검사 전 이력에서 기록 여부를 확인하세요. "
+                        f"원인: {exc}"
+                    ) from exc
+                self.root.after(
+                    0,
+                    lambda: self._finish_hash_baseline_comparison(
+                        cancel_event, report=report
+                    ),
+                )
+            except InterruptedError:
+                self.root.after(
+                    0,
+                    lambda: self._finish_hash_baseline_comparison(
+                        cancel_event, cancelled=True
+                    ),
+                )
+            except (SystemExit, KeyboardInterrupt) as exc:
+                error = RuntimeError(f"Hash comparison worker stopped: {exc}")
+                self.root.after(
+                    0,
+                    lambda: self._finish_hash_baseline_comparison(
+                        cancel_event, error=error
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(
+                    0,
+                    lambda error=exc: self._finish_hash_baseline_comparison(
+                        cancel_event, error=error
+                    ),
+                )
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except (OSError, RuntimeError) as exc:
+            self._finish_hash_baseline_comparison(cancel_event, error=exc)
+
+    def _finish_hash_baseline_comparison(
+        self,
+        cancel_event: threading.Event,
+        *,
+        report: dict | None = None,
+        error: Exception | None = None,
+        cancelled: bool = False,
+    ) -> None:
+        if self._cancel_event is not cancel_event:
+            return
+        self._active_hash_comparison = None
+        self.btn_clear.set_enabled(True)
+        self.btn_save.set_enabled(True)
+        self.btn_actions.set_enabled(True)
+        if cancelled:
+            self._finish_hash_cancelled()
+        elif error is not None:
+            self._on_error(str(error))
+        elif report is not None:
+            self._render_hash_comparison(report)
+            if cancel_event.is_set():
+                self.status_var.set(
+                    "이력 저장 단계에서 중지 요청이 들어와 결과가 기록되었습니다."
+                )
+        else:
+            self._on_error("해시 비교 결과가 없습니다.")
+        if self._closing_after_hash:
+            self.root.destroy()
+
+    def _render_hash_comparison(self, report: dict) -> None:
+        self._last_report = report
+        self._last_ai_text = ""
+        self._last_folder_text = format_comparison(report)
+        self._set_text(self.txt_folder, self._last_folder_text)
+        json_text = json.dumps(report, ensure_ascii=False, indent=2)
+        self._set_text(self.txt_json, json_text)
+        self.notebook.select(self.txt_folder.master)
+        self.status_var.set(comparison_status(report))
+        self._cancel_event = None
+        self._set_busy(False)
+
+    def _finish_hash_cancelled(self) -> None:
+        self._cancel_event = None
+        self._set_busy(False)
+        self.status_var.set(self._t("hash_cancelled"))
+
+    def verify_external_hash(self) -> None:
+        selected = filedialog.askopenfilename(title="외부에서 받은 해시와 비교할 파일 선택")
+        if not selected:
+            return
+        expected = simpledialog.askstring(
+            "SHA-256 / SHA-512 확인",
+            "파일과 함께 제공된 SHA-256 또는 SHA-512 값을 붙여넣으세요.\n"
+            "길이(64/128자리)를 자동 판별하며 sha256sum 형식도 지원합니다.",
+            parent=self.root,
+        )
+        if expected is None:
+            return
+        try:
+            algorithm, expected_hash = normalize_hash(expected)
+        except ValueError as exc:
+            messagebox.showerror("잘못된 해시", str(exc))
+            return
+
+        target = Path(selected)
+        self._start_external_hash_check(target, expected_hash, algorithm=algorithm)
+
+    def _start_external_hash_check(
+        self,
+        target: Path,
+        expected_hash: str,
+        recheck_of: str = "",
+        *,
+        algorithm: str = "",
+    ) -> None:
+        detected_algorithm, normalized_hash = normalize_hash(expected_hash)
+        if algorithm and algorithm != detected_algorithm:
+            raise ValueError("Provided hash algorithm does not match the hash length.")
+        expected_hash = normalized_hash
+        algorithm = detected_algorithm
+        self._set_busy(True)
+        self.status_var.set(f"외부 제공 {algorithm}와 비교 중: {target} ...")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+
+        def _worker() -> None:
+            try:
+                report = verify_external_hash(target, expected_hash, cancel_event)
+                history_entry = {
+                    "operation": "external_hash",
+                    "target_path": str(target.resolve()),
+                    "algorithm": report["algorithm"],
+                    "algorithms": report["algorithms"],
+                    "expected_hash": report["expected_hash"],
+                    "current_hash": report["current_hash"],
+                    "sha256": report["sha256"],
+                    "sha512": report["sha512"],
+                    "matches": report["matches"],
+                }
+                if recheck_of:
+                    history_entry["recheck_of"] = recheck_of
+                record_hash_check(history_entry)
+                self.root.after(0, lambda: self._render_external_hash_result(report))
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_external_hash_result(self, report: dict) -> None:
+        state = (
+            f"일치 — 파일이 제공된 {report['algorithm']}과 같습니다."
+            if report["matches"]
+            else f"불일치 — 파일 내용이 제공된 {report['algorithm']}과 다릅니다."
+        )
+        lines = [
+            f"=== 외부 제공 {report['algorithm']} 확인 결과 ===",
+            f"파일: {report['root']}",
+            f"결과: {state}",
+            f"제공된 {report['algorithm']}: {report['expected_hash']}",
+            f"계산된 {report['algorithm']}: {report['current_hash']}",
+            f"동시 생성 SHA-256: {report['sha256']}",
+            f"동시 생성 SHA-512: {report['sha512']}",
+        ]
+        self._last_report = report
+        self._last_ai_text = ""
+        self._last_folder_text = "\n".join(lines)
+        self._set_text(self.txt_folder, self._last_folder_text)
+        self._set_text(self.txt_json, json.dumps(report, ensure_ascii=False, indent=2))
+        self.notebook.select(self.txt_folder.master)
+        self.status_var.set(
+            f"외부 {report['algorithm']} 확인 완료: {'일치' if report['matches'] else '불일치'}"
+        )
+        self._cancel_event = None
+        self._set_busy(False)
+
+    def show_hash_history(self) -> None:
+        try:
+            history = load_hash_check_history()
+        except ValueError as exc:
+            messagebox.showerror("해시 이력 오류", str(exc))
+            return
+        if not history:
+            messagebox.showinfo("해시 검사 이력", "저장된 해시 검사 이력이 없습니다.")
+            return
+
+        window = tk.Toplevel(self.root)
+        window.title("해시 검사 이력 / 재검사")
+        window.geometry("760x360")
+        window.transient(self.root)
+        window.configure(bg=self.colors["panel"])
+        scrollbar = tk.Scrollbar(window)
+        scrollbar.pack(side="right", fill="y", padx=(0, 10), pady=10)
+        listbox = tk.Listbox(
+            window,
+            bg=self.colors["input"],
+            fg=self.colors["fg"],
+            selectbackground=self.colors["accent"],
+            font=FONT_MONO,
+            yscrollcommand=scrollbar.set,
+        )
+        listbox.pack(fill="both", expand=True, side="left", padx=(10, 0), pady=10)
+        scrollbar.configure(command=listbox.yview)
+        recent = list(reversed(history[-100:]))
+        for item in recent:
+            operation = item.get("operation", "unknown")
+            target = item.get("target_path", "")
+            recorded_at = item.get("recorded_at", "")
+            if operation in {"external_sha256", "external_hash"}:
+                operation_name = "외부 해시"
+                result = "일치" if item.get("matches") else "불일치"
+            elif operation == "baseline_compare":
+                result_data = item.get("result") or {}
+                is_fast = result_data.get("mode") == "fast"
+                operation_name = "빠른 비교" if is_fast else "기준 비교"
+                result = (
+                    f"변경 {result_data.get('modified', '?')}, "
+                    f"추가 {result_data.get('added', '?')}, "
+                    f"삭제 {result_data.get('removed', '?')}"
+                )
+                if is_fast:
+                    result += f", 미검증 {result_data.get('reused', 0)}"
+                if item.get("operation_id"):
+                    result += f", ID {item['operation_id']}"
+            elif operation == "folder_audit":
+                operation_name = "폴더 점검"
+                result_data = item.get("result") or {}
+                result = (
+                    f"검사 {result_data.get('scanned_count', 0)}, "
+                    f"주의 {result_data.get('flagged_count', 0)}"
+                )
+            elif operation == "pc_audit":
+                operation_name = "PC 점검"
+                result_data = item.get("result") or {}
+                result = (
+                    f"외부 포트 {result_data.get('exposed_ports_count', 0)}, "
+                    f"해시 {result_data.get('downloads_hashed', 0)}"
+                )
+            elif operation in {"file_triage", "folder_watch", "startup_argument", "workspace_copy"}:
+                operation_name = {
+                    "file_triage": "파일 분석",
+                    "folder_watch": "폴더 감시",
+                    "startup_argument": "파일 분석",
+                    "workspace_copy": "워크스페이스 복사",
+                }[operation]
+                result_data = item.get("result") or {}
+                result = (
+                    "복사 검증 일치"
+                    if operation == "workspace_copy" and result_data.get("copy_matches_source")
+                    else (
+                        "복사 검증 불일치"
+                        if operation == "workspace_copy"
+                        else str(result_data.get("severity", "검사 완료"))
+                    )
+                )
+            else:
+                operation_name = "기준 생성"
+                result = f"기준 저장 {item.get('scanned_count', 0)}개"
+            listbox.insert("end", f"{recorded_at} | {operation_name} | {result} | {target}")
+        if recent:
+            listbox.selection_set(0)
+
+        buttons = tk.Frame(window, bg=self.colors["panel"])
+        buttons.pack(fill="x", padx=10, pady=(0, 10))
+        recheck_button = RoundedButton(
+            buttons,
+            "선택 기록 재검사",
+            lambda: self._recheck_hash_history_entry(
+                window, listbox, recent
+            ),
+            accent=True,
+            width=140,
+            height=30,
+            parent_bg=self.colors["panel"],
+        )
+        recheck_button.pack(side="right", padx=(6, 0))
+        recheck_button.apply_theme(self.colors, self.colors["panel"])
+        close_button = RoundedButton(
+            buttons,
+            "닫기",
+            window.destroy,
+            width=70,
+            height=30,
+            parent_bg=self.colors["panel"],
+        )
+        close_button.pack(side="right")
+        close_button.apply_theme(self.colors, self.colors["panel"])
+        window.grab_set()
+
+    def _recheck_hash_history_entry(
+        self,
+        window: tk.Toplevel,
+        listbox: tk.Listbox,
+        history: list[dict],
+    ) -> None:
+        selection = listbox.curselection()
+        if not selection:
+            messagebox.showinfo("해시 검사 이력", "재검사할 기록을 선택하세요.", parent=window)
+            return
+        entry = history[selection[0]]
+        operation = entry.get("operation")
+        target_value = entry.get("target_path")
+        if not isinstance(target_value, str) or not target_value.strip():
+            messagebox.showerror("재검사 오류", "이 기록에 검사 대상 경로가 없습니다.", parent=window)
+            return
+        target = Path(target_value)
+        recheck_of = entry.get("recorded_at", "")
+        window.destroy()
+        if operation in {"baseline_created", "baseline_compare"}:
+            baseline_value = entry.get("baseline_path")
+            if not isinstance(baseline_value, str) or not baseline_value.strip():
+                messagebox.showerror("재검사 오류", "이 기록에 기준 파일 경로가 없습니다.")
+                return
+            baseline_path = Path(baseline_value)
+            if not target.is_file() and not target.is_dir():
+                messagebox.showerror("재검사 오류", f"검사 대상을 찾을 수 없습니다:\n{target}")
+                return
+            if not baseline_path.is_file():
+                messagebox.showerror("재검사 오류", f"기준 파일을 찾을 수 없습니다:\n{baseline_path}")
+                return
+            self._start_hash_baseline_comparison(target, baseline_path, recheck_of)
+        elif operation in {"external_sha256", "external_hash"}:
+            expected = str(entry.get("expected_hash") or entry.get("expected_sha256") or "")
+            if not target.is_file():
+                messagebox.showerror("재검사 오류", f"검사할 파일을 찾을 수 없습니다:\n{target}")
+                return
+            try:
+                self._start_external_hash_check(
+                    target,
+                    expected,
+                    recheck_of,
+                    algorithm=str(entry.get("algorithm", "")),
+                )
+            except ValueError as exc:
+                messagebox.showerror("재검사 오류", str(exc))
+        elif operation in {
+            "file_triage",
+            "folder_watch",
+            "startup_argument",
+            "folder_audit",
+            "history_compare",
+            "workspace_copy",
+        }:
+            snapshot = entry.get("snapshot")
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("files"), dict):
+                messagebox.showerror("재검사 오류", "이 기록에 비교할 해시 스냅샷이 없습니다.")
+                return
+            if not target.is_file() and not target.is_dir():
+                messagebox.showerror("재검사 오류", f"검사 대상을 찾을 수 없습니다:\n{target}")
+                return
+            self._start_hash_snapshot_comparison(target, snapshot, recheck_of)
+        else:
+            messagebox.showinfo(
+                "재검사 안내",
+                "PC 점검 기록은 'PC 기준선 저장' 기능으로 다음 PC 점검과 비교할 수 있습니다.",
+            )
+
+    def _start_hash_snapshot_comparison(
+        self,
+        target: Path,
+        baseline_snapshot: dict,
+        recheck_of: str,
+    ) -> None:
+        self._set_busy(True)
+        self.status_var.set(f"이전 검사 이력과 비교 중: {target} ...")
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+
+        def _worker() -> None:
+            try:
+                if baseline_snapshot.get("scope") == "folder_audit":
+                    audit = audit_directory(
+                        target,
+                        respect_gitignore=bool(
+                            baseline_snapshot.get("respect_gitignore", False)
+                        ),
+                        source_only=bool(baseline_snapshot.get("source_only", False)),
+                        cancel_event=cancel_event,
+                        max_analysis_bytes=analysis_limit,
+                    )
+                    if audit.get("incomplete"):
+                        raise ValueError("폴더 점검이 미완료되어 이력과 비교할 수 없습니다.")
+                    current_snapshot = {
+                        "target_type": "folder",
+                        "root": audit["root"],
+                        "algorithms": audit.get("hash_algorithms", ["SHA-256", "SHA-512"]),
+                        "scope": "folder_audit",
+                        "respect_gitignore": audit["respect_gitignore"],
+                        "source_only": audit["source_only"],
+                        "files": {
+                            item["rel_path"]: {
+                                "sha256": item["sha256"],
+                                "sha512": item["sha512"],
+                                "size_bytes": item["size_bytes"],
+                                "mtime_ns": item.get("mtime_ns"),
+                            }
+                            for item in audit.get("items", [])
+                        },
+                    }
+                else:
+                    current = create_hash_baseline(target, cancel_event)
+                    current_snapshot = {
+                        "target_type": current["target_type"],
+                        "root": current["root"],
+                        "algorithms": current["algorithms"],
+                        "files": current["files"],
+                    }
+                report = compare_hash_snapshots(
+                    current_snapshot,
+                    baseline_snapshot,
+                    baseline_file=f"history:{recheck_of}",
+                )
+                record_hash_check({
+                    "operation": "history_compare",
+                    "target_path": str(target.resolve()),
+                    "algorithm": "SHA-256 + SHA-512",
+                    "algorithms": ["SHA-256", "SHA-512"],
+                    "snapshot": current_snapshot,
+                    "result": {
+                        "modified": len(report["modified"]),
+                        "added": len(report["added"]),
+                        "removed": len(report["removed"]),
+                        "unchanged": report["unchanged_count"],
+                    },
+                    "recheck_of": recheck_of,
+                })
+                self.root.after(0, lambda: self._render_hash_comparison(report))
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def start_analysis(self, *, use_llm: bool, source: str = "file_triage") -> None:
         if self._busy:
             return
         enabled_tools = self._enabled_tools_list()
@@ -1653,6 +2765,7 @@ class TriageApp:
             name: variable.get().strip() for name, variable in self.tool_path_vars.items()
         }
         yara_rules_path = self.yara_rules_path_var.get().strip()
+        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
         self._persist_settings()
 
         def _progress(name: str, index: int, total: int) -> None:
@@ -1674,6 +2787,7 @@ class TriageApp:
                     yara_rules_path,
                     progress_callback=_progress,
                     cancel_event=cancel_event,
+                    max_analysis_bytes=analysis_limit,
                 )
                 report = analysis["report"]
                 rea_data = analysis["rea"]
@@ -1691,9 +2805,19 @@ class TriageApp:
                     ai_text = "[모델명이 비어 있습니다 — '설정 · AI' 탭에서 모델을 입력하거나 선택하세요.]"
                 elif not use_llm:
                     ai_text = "[정적 파이프라인 실행 완료 — AI 요약을 보려면 '정적+AI'를 누르세요.]"
-                self.root.after(0, lambda: self._render_results(report, rea_data, ai_text))
+                self.root.after(
+                    0,
+                    lambda: self._render_results(
+                        report, rea_data, ai_text, history_source=source
+                    ),
+                )
+            except InterruptedError:
+                self.root.after(0, self._finish_hash_cancelled)
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+                if source == "folder_watch":
+                    self.root.after(0, lambda e=exc: self._watch_target_error(target, e))
+                else:
+                    self.root.after(0, lambda e=exc: self._on_error(str(e)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1727,6 +2851,7 @@ class TriageApp:
         ai_text: str,
         *,
         record_history: bool = True,
+        history_source: str = "file_triage",
     ) -> None:
         self._cancel_event = None
         self._last_report = report
@@ -1759,11 +2884,13 @@ class TriageApp:
             f"{risk_head} | YARA {overall['yara_matches']} · "
             f"CAPA {overall['capa_rules']} · FLOSS {overall['floss_obfuscated']}{trust_tag}"
         )
+        if overall["incomplete"]:
+            risk_summary += " [검사 미완료]"
         sev = overall["severity"]
         risk_color = (
             t["success"]
             if trusted
-            else (t["danger"] if sev == "high" else (t["warn"] if sev == "medium" else t["success"]))
+            else (t["danger"] if sev == "high" else (t["warn"] if sev in {"medium", "unknown"} else t["success"]))
         )
         self.meta_labels["risk"].configure(text=risk_summary, fg=risk_color)
         self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
@@ -1806,11 +2933,31 @@ class TriageApp:
                 record_recent_history(report, ai_text)
             except OSError:
                 pass
+            try:
+                history_entry = build_file_hash_history_entry(
+                    report,
+                    history_source,
+                    {
+                        "severity": sev,
+                        "risk_score": overall.get("risk_score"),
+                    },
+                )
+                if history_entry is not None:
+                    record_hash_check(history_entry)
+            except OSError as exc:
+                self._notify_hash_history_error(exc)
         self._set_busy(False)
         self.check_llm_health()
 
     def _format_static_detail(self, report: dict) -> str:
         lines: list[str] = []
+        lines.extend(
+            [
+                "=== 파일 해시 ===",
+                f"SHA-256: {report.get('sha256', '-')}",
+                f"SHA-512: {report.get('sha512', '-')}",
+            ]
+        )
         s = report.get("symbols", {})
         lines.append("=== 위험 API / 심볼 탐지 ===")
         for key in ("command_exec", "dynamic_code", "network", "crypto", "anti_debug", "dangerous_c"):
@@ -1851,6 +2998,13 @@ class TriageApp:
     def _default_report_filename(self) -> str:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         report = self._last_report or {}
+        if report.get("kind") in {
+            "file_integrity_baseline",
+            "file_integrity_comparison",
+            "file_integrity_external_hash",
+        }:
+            root_name = Path(str(report.get("root") or "target")).name or "target"
+            return f"sha256_integrity_{root_name}_{stamp}.json"
         if "items" in report:
             root_name = Path(str(report.get("root") or "folder")).name or "folder"
             return f"folder_audit_{root_name}_{stamp}.json"
@@ -1899,22 +3053,34 @@ class TriageApp:
                 ).encode("utf-8")
                 write_atomic_bytes(out, md_bytes)
             elif ext == ".txt":
-                guidance = build_actionable_guidance(
-                    self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
-                )
-                if "items" in self._last_report:
+                if self._last_report.get("kind") in {
+                    "file_integrity_baseline",
+                    "file_integrity_comparison",
+                    "file_integrity_external_hash",
+                }:
+                    text = f"{self.txt_folder.get('1.0', 'end').strip()}\n"
+                elif "items" in self._last_report:
+                    guidance = build_actionable_guidance(
+                        self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
+                    )
                     text = (
                         f"{guidance}\n\n"
                         f"[AI 요약]\n{self._last_ai_text}\n\n"
                         f"{self.txt_folder.get('1.0', 'end').strip()}\n"
                     )
                 elif self._last_report.get("kind") == "local_pc_audit":
+                    guidance = build_actionable_guidance(
+                        self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
+                    )
                     text = (
                         f"{guidance}\n\n"
                         f"[AI 요약]\n{self._last_ai_text}\n\n"
                         f"{self.txt_pc.get('1.0', 'end').strip()}\n"
                     )
                 else:
+                    guidance = build_actionable_guidance(
+                        self._last_report, getattr(self, "_last_rea_data", None), lang=self.lang
+                    )
                     static_part = (
                         self._format_static_detail(self._last_report)
                         if "symbols" in self._last_report
@@ -1948,6 +3114,9 @@ class TriageApp:
                         "root": self._last_report.get("root"),
                         "scanned_count": self._last_report.get("app_scanned_count"),
                         "flagged_count": self._last_report.get("app_flagged_count"),
+                        "incomplete": self._last_report.get("incomplete", False),
+                        "truncated": self._last_report.get("truncated", False),
+                        "errors": self._last_report.get("errors", []),
                         "items": self._last_report.get("app_items", []),
                     }
                     app_payload = {
@@ -1978,7 +3147,19 @@ class TriageApp:
             return
         self.status_var.set(f"저장 완료: {out}")
 
+    def _hash_comparison_active(self) -> bool:
+        return (
+            self._active_hash_comparison is not None
+            and self._cancel_event is self._active_hash_comparison
+        )
+
     def clear_results(self) -> None:
+        if self._hash_comparison_active():
+            messagebox.showinfo(
+                "초기화 안내",
+                "해시 비교가 끝나거나 중지된 후 초기화할 수 있습니다.",
+            )
+            return
         self._last_report = None
         self._last_ai_text = ""
         self._last_folder_text = ""

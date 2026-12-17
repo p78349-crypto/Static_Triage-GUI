@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from local_triage import (
     audit_directory,
+    analyze_file,
+    AnalysisLimitError,
+    diff_folder_audit,
     build_actionable_guidance,
     build_llm_triage_payload,
     compute_overall_triage_summary,
@@ -20,6 +24,9 @@ from local_triage import (
     export_html_bundle,
     extract_unified_iocs,
     _run_extension_tool,
+    _run_subprocess_cancellable,
+    _read_listening_ports,
+    _scan_recent_downloads,
     inspect_tool_readiness,
     is_trusted_hash,
     load_recent_history,
@@ -32,9 +39,76 @@ from local_triage import (
     toggle_trusted_hash,
 )
 from theme import load_settings, save_settings
+from triage_gui import TriageApp
 
 
 class ExtensionToolTests(unittest.TestCase):
+    def test_cancellable_subprocess_drains_large_output(self) -> None:
+        result = _run_subprocess_cancellable(
+            [sys.executable, "-c", "import sys; sys.stdout.write('x' * 1048576)"],
+            timeout=10,
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(result[0], 0)
+        self.assertEqual(len(result[1]), 1048576)
+        self.assertEqual(result[3], "")
+
+    def test_cancellable_subprocess_stops_after_cancel(self) -> None:
+        event = threading.Event()
+        timer = threading.Timer(0.2, event.set)
+        timer.start()
+        try:
+            result = _run_subprocess_cancellable(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                timeout=5,
+                cancel_event=event,
+            )
+        finally:
+            timer.cancel()
+            timer.join()
+        self.assertEqual(result[3], "cancelled")
+
+    def test_safe_copy_rejects_changed_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "sample.bin"
+            target.write_bytes(b"before")
+            import shutil
+            copy = shutil.copy2
+
+            def change_then_copy(src: Path, dst: Path) -> str:
+                src.write_bytes(b"changed")
+                return str(copy(src, dst))
+
+            with patch("local_triage.shutil.copy2", side_effect=change_then_copy):
+                with self.assertRaisesRegex(OSError, "changed between"):
+                    run_selected_pipeline(target, ["decepticon"], {}, "")
+
+    def test_incomplete_and_size_limited_analysis_are_not_low_risk(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "sample.bin"
+            target.write_bytes(b"sample")
+            with patch("local_triage.STATIC_ANALYSIS_MAX_BYTES", 1):
+                report = run_selected_pipeline(target, ["decepticon"], {}, "")["report"]
+            self.assertEqual(report["pipeline"]["stages"][0]["status"], "limited")
+            self.assertEqual(compute_overall_triage_summary(report)["severity"], "unknown")
+            self.assertIn("검사 미완료", build_actionable_guidance(report))
+
+    def test_large_file_limit_keeps_other_tools_running(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "sample.bin"
+            target.write_bytes(b"sample")
+            output = {"tools": {"capa": {"status": "ok", "output": {"rules": {}}}}}
+            with (
+                patch("local_triage.STATIC_ANALYSIS_MAX_BYTES", 1),
+                patch("local_triage.run_extension_tools", return_value=output) as run_tools,
+            ):
+                report = run_selected_pipeline(target, ["decepticon", "capa"], {}, "")["report"]
+            run_tools.assert_called_once()
+            self.assertEqual(report["pipeline"]["stages"][0]["status"], "limited")
+            self.assertEqual(report["tools"]["capa"]["status"], "ok")
+            self.assertEqual(len(report["sha256"]), 64)
+            self.assertEqual(len(report["sha512"]), 128)
+
     def test_missing_executable_is_reported_without_running_process(self) -> None:
         target = Path("sample.exe")
         with (
@@ -242,13 +316,17 @@ class ExtensionToolTests(unittest.TestCase):
             progress: list[tuple[str, int, int]] = []
 
             def fake_extensions(
-                _target: Path,
+                file_path: Path,
                 names: list[str],
-                _paths: dict[str, str],
-                _rules_path: str,
+                paths: dict[str, str],
+                rules_path: str,
                 progress_callback=None,
                 cancel_event=None,
             ) -> dict[str, object]:
+                self.assertEqual(file_path.name, target.name)
+                self.assertEqual(paths, {})
+                self.assertEqual(rules_path, "")
+                self.assertIsNone(cancel_event)
                 for index, name in enumerate(names, start=1):
                     calls.append(name)
                     if progress_callback:
@@ -260,9 +338,19 @@ class ExtensionToolTests(unittest.TestCase):
                     }
                 }
 
+            def fake_analyze(file_path: Path, **kwargs: object) -> dict[str, str]:
+                self.assertIn("cancel_event", kwargs)
+                self.assertIn("hash_result", kwargs)
+                calls.append("decepticon")
+                return {"file": str(file_path)}
+
             with (
-                patch("local_triage.analyze_file", side_effect=lambda _target: calls.append("decepticon") or {"file": str(target)}),
-                patch("local_triage.run_rea_inspection", side_effect=lambda _target: calls.append("rea") or {"available": True}),
+                patch("local_triage.analyze_file", side_effect=fake_analyze),
+                patch(
+                    "local_triage.run_rea_inspection",
+                    side_effect=lambda file_path: calls.append("rea")
+                    or {"available": True, "file": str(file_path)},
+                ),
                 patch("local_triage.run_extension_tools", side_effect=fake_extensions),
             ):
                 result = run_five_tool_analysis(
@@ -396,7 +484,9 @@ class ExtensionToolTests(unittest.TestCase):
             target.write_bytes(b"MZ" + b"A" * 64)
             seen_targets: list[Path] = []
 
-            def fake_analyze(path: Path) -> dict[str, object]:
+            def fake_analyze(path: Path, **kwargs: object) -> dict[str, object]:
+                self.assertIn("cancel_event", kwargs)
+                self.assertIn("hash_result", kwargs)
                 seen_targets.append(path)
                 (path.parent / f"{path.name}.viv").write_text("cache", encoding="utf-8")
                 return {
@@ -507,6 +597,184 @@ class ExtensionToolTests(unittest.TestCase):
             status = inspect_tool_readiness({"yara": str(yara_exe)}, str(rules))
             self.assertEqual(status["yara"]["status"], "ready")
             self.assertEqual(status["yara"]["rule_count"], "2")
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_custom_limit_allows_file_above_default(self) -> None:
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "large.bin"
+            with target.open("wb") as stream:
+                stream.truncate(64 * mib + 1)
+            with patch("local_triage.analyze_file", return_value={"symbols": {}}) as analyze:
+                default = run_selected_pipeline(target, ["decepticon"], {}, "", use_safe_copy=False)["report"]
+                custom = run_selected_pipeline(
+                    target, ["decepticon"], {}, "", use_safe_copy=False, max_analysis_bytes=65 * mib
+                )["report"]
+            self.assertEqual(default["pipeline"]["stages"][0]["status"], "limited")
+            self.assertEqual(custom["pipeline"]["stages"][0]["status"], "ok")
+            self.assertEqual(analyze.call_args.kwargs["max_analysis_bytes"], 65 * mib)
+
+    def test_custom_limit_applies_to_direct_and_folder_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            target = root / "sample.py"
+            target.write_bytes(b"a = 1\n")
+            with self.assertRaises(AnalysisLimitError):
+                analyze_file(target, max_analysis_bytes=5)
+            self.assertEqual(analyze_file(target, max_analysis_bytes=6)["size_bytes"], 6)
+            self.assertTrue(audit_directory(root, max_analysis_bytes=5)["incomplete"])
+            self.assertFalse(audit_directory(root, max_analysis_bytes=6)["incomplete"])
+            for value in (0, -1, True):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    audit_directory(root, max_analysis_bytes=value)
+
+    def test_custom_limit_setting_is_saved_and_cancel_preserves_it(self) -> None:
+        app = MagicMock()
+        app._static_analysis_limit_mib = 64
+        app._t.side_effect = lambda key: {
+            "static_limit_title": "limit",
+            "static_limit_prompt": "prompt",
+            "static_limit_button": "Decepticon {size} MiB",
+            "static_limit_saved": "{size} MiB",
+        }[key]
+        with patch("triage_gui.simpledialog.askinteger", return_value=256) as ask:
+            TriageApp._set_static_analysis_limit(app)
+        self.assertEqual(ask.call_args.kwargs["minvalue"], 1)
+        self.assertEqual(app._static_analysis_limit_mib, 256)
+        app._persist_settings.assert_called_once()
+        with patch("triage_gui.simpledialog.askinteger", return_value=None):
+            TriageApp._set_static_analysis_limit(app)
+        self.assertEqual(app._static_analysis_limit_mib, 256)
+        app._persist_settings.assert_called_once()
+
+        app.tool_path_vars = {name: MagicMock() for name in ("capa", "floss", "yara")}
+        for variable in app.tool_path_vars.values():
+            variable.get.return_value = ""
+        for name in ("yara_rules_path_var", "tool_search_root_var", "llm_url_var", "model_var"):
+            getattr(app, name).get.return_value = ""
+        app.tool_enabled_vars = {}
+        app.tool_repo_dirs = {}
+        settings = TriageApp._tool_settings(app)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("theme.SETTINGS_PATH", Path(temp_dir) / "settings.json"):
+                save_settings("다크", "ko", settings)
+                self.assertEqual(load_settings()["decepticon_limit_mib"], 256)
+
+    def test_pc_downloads_respect_custom_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            downloads = Path(temp_dir) / "Downloads"
+            downloads.mkdir()
+            (downloads / "setup.exe").write_bytes(b"xx")
+            with patch("local_triage.Path.home", return_value=Path(temp_dir)):
+                rows = _scan_recent_downloads(max_analysis_bytes=1)
+            self.assertIn("Decepticon 제한", rows[0]["flags"][0])
+
+    def test_folder_errors_and_limit_are_incomplete_and_not_comparable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "a.py").write_text("a = 1", encoding="utf-8")
+            (root / "b.py").write_text("b = 2", encoding="utf-8")
+            with patch("local_triage.analyze_file", side_effect=OSError("access denied")):
+                failed = audit_directory(root)
+            self.assertTrue(failed["incomplete"])
+            self.assertEqual(len(failed["errors"]), 2)
+            self.assertIn("access denied", failed["errors"][0]["error"])
+            self.assertNotIn("Clean Audit", build_actionable_guidance(failed, lang="en"))
+
+            limited = audit_directory(root, max_files=1)
+            self.assertTrue(limited["incomplete"])
+            self.assertTrue(limited["truncated"])
+            baseline = root / "baseline.json"
+            baseline.write_text(json.dumps({"items": []}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                diff_folder_audit(limited, baseline)
+            baseline.write_text(json.dumps({"items": [], "incomplete": True}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                diff_folder_audit({"items": []}, baseline)
+
+    def test_incomplete_folder_history_has_no_recheck_snapshot(self) -> None:
+        app = MagicMock()
+        app._language.return_value = "ko"
+        audit = {"root": "folder", "items": [], "incomplete": True, "truncated": True, "errors": []}
+        with patch("triage_gui.record_hash_check") as record:
+            TriageApp._record_folder_audit_history(app, audit)
+        entry = record.call_args.args[0]
+        self.assertIsNone(entry["snapshot"])
+        self.assertTrue(entry["result"]["incomplete"])
+
+    def test_watch_processes_all_new_files_including_when_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first, second, third = (root / name for name in ("a.exe", "b.exe", "c.exe"))
+            first.touch()
+            second.touch()
+            app = MagicMock()
+            app._watch_active = True
+            app._watch_dir = root
+            app._watch_seen = set()
+            app._busy = False
+            TriageApp._poll_watch_dir(app)
+            self.assertEqual(len(app._watch_seen), 1)
+            app._busy = True
+            third.touch()
+            TriageApp._poll_watch_dir(app)
+            self.assertEqual(len(app._watch_seen), 1)
+            app._busy = False
+            TriageApp._poll_watch_dir(app)
+            TriageApp._poll_watch_dir(app)
+            targets = {call.args[0] for call in app._check_watched_target.call_args_list}
+            self.assertEqual(targets, {first, second, third})
+
+    def test_port_errors_are_not_reported_as_empty_results(self) -> None:
+        with patch("local_triage.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "access denied")
+            with self.assertRaisesRegex(OSError, "access denied"):
+                _read_listening_ports()
+            run.return_value = subprocess.CompletedProcess([], 0, "not json", "")
+            with self.assertRaisesRegex(OSError, "parse"):
+                _read_listening_ports()
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertEqual(_read_listening_ports(), [])
+
+    def test_unscanned_download_is_not_labeled_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            downloads = Path(temp_dir) / "Downloads"
+            downloads.mkdir()
+            (downloads / "setup.msi").write_bytes(b"test")
+            with patch("local_triage.Path.home", return_value=Path(temp_dir)):
+                rows = _scan_recent_downloads()
+            self.assertIn("미검사", rows[0]["flags"][0])
+            self.assertFalse(rows[0]["sha256"])
+
+    def test_pc_busy_disables_stop(self) -> None:
+        app = MagicMock()
+        TriageApp._set_busy(app, True, cancellable=False)
+        app.btn_stop.set_enabled.assert_called_with(False)
+        app.btn_stop_tools.set_enabled.assert_called_with(False)
+
+    def test_hash_reports_restore_to_their_own_views(self) -> None:
+        for report, renderer in (
+            ({"format": "static-triage-hash-baseline"}, "_render_hash_baseline"),
+            ({"kind": "file_integrity_comparison"}, "_render_hash_comparison"),
+            ({"kind": "file_integrity_external_hash"}, "_render_external_hash_result"),
+        ):
+            with self.subTest(report=report):
+                app = MagicMock()
+                TriageApp._restore_report_view(app, report, "", source_path=Path("saved.json"))
+                getattr(app, renderer).assert_called_once()
+                app._render_results.assert_not_called()
+
+    def test_old_sha256_baseline_renders_without_new_fields(self) -> None:
+        app = MagicMock()
+        baseline = {
+            "root": "sample", "target_type": "file", "scanned_count": 1,
+            "files": {".": {"size_bytes": 1, "sha256": "abc"}},
+        }
+        TriageApp._render_hash_baseline(app, baseline, Path("baseline.json"))
+        text = app._set_text.call_args_list[0].args[1]
+        self.assertIn("SHA-256: abc", text)
+        self.assertNotIn("SHA-512:", text)
 
 
 if __name__ == "__main__":

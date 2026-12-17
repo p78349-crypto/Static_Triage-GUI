@@ -13,3 +13,4 @@ logs/
 .pc_baseline.json
 .env
 settings.json
+managed_tools/
