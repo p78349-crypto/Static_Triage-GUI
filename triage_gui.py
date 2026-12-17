@@ -242,7 +242,7 @@ class TriageApp:
         ):
             self._closing_after_hash = True
             event.set()
-            self.status_var.set("해시 비교 중지 후 종료 중...")
+            self.status_var.set(self._t("st_closing_hash"))
 
     def _tool_settings(self) -> dict[str, object]:
         settings: dict[str, object] = {
@@ -1226,7 +1226,7 @@ class TriageApp:
                 self._last_report, self._last_ai_text, lang=self.lang
             )
             open_in_browser(out)
-            self.status_var.set(f"웹 뷰어 열기 완료: {out.name}")
+            self.status_var.set(self._t("st_web_opened").format(name=out.name))
         except OSError as exc:
             _LOG.error("Web preview failed: %s", exc)
             messagebox.showerror("웹 보기 오류", f"웹 보고서를 생성하지 못했습니다:\n{exc}")
@@ -1285,7 +1285,7 @@ class TriageApp:
         )
         if selected:
             self.file_var.set(selected)
-            self.status_var.set(f"선택됨: {selected}")
+            self.status_var.set(self._t("st_selected").format(path=selected))
 
     def browse_tool_executable(self, name: str) -> None:
         selected = filedialog.askopenfilename(
@@ -1296,7 +1296,7 @@ class TriageApp:
             self.tool_path_vars[name].set(selected)
             self._refresh_tool_readiness()
             self._persist_settings()
-            self.status_var.set(f"{name.upper()} 경로 저장 완료")
+            self.status_var.set(self._t("st_tool_saved").format(tool=name.upper()))
 
     def browse_yara_rules(self) -> None:
         selected = filedialog.askdirectory(title="YARA 룰 폴더 선택")
@@ -1304,7 +1304,7 @@ class TriageApp:
             self.yara_rules_path_var.set(selected)
             self._refresh_tool_readiness()
             self._persist_settings()
-            self.status_var.set("YARA 룰 폴더 저장 완료")
+            self.status_var.set(self._t("st_yara_saved"))
 
     def browse_repository_search_root(self) -> None:
         selected = filedialog.askdirectory(title="도구 저장소가 들어 있는 상위 폴더 선택")
@@ -1411,7 +1411,7 @@ class TriageApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self.status_var.set(f"클립보드에 복사됨: {label}")
+        self.status_var.set(self._t("st_copied").format(label=label))
 
     def copy_sha256(self) -> None:
         sha = str((self._last_report or {}).get("sha256") or "")
@@ -1439,7 +1439,7 @@ class TriageApp:
             subprocess.Popen(["explorer", f"/select,{target.resolve()}"])
         else:
             messagebox.showinfo("위치", str(target.resolve().parent))
-        self.status_var.set(f"탐색기에서 위치 열기: {target.name}")
+        self.status_var.set(self._t("st_opened_loc").format(name=target.name))
 
     def reanalyze_ai_only(self) -> None:
         if self._busy:
@@ -1455,7 +1455,7 @@ class TriageApp:
             return
         report = self._last_report
         self._set_busy(True)
-        self.status_var.set(f"기존 결과로 LLM({model}) 재요약 중...")
+        self.status_var.set(self._t("st_reanalyze").format(model=model))
 
         def _worker() -> None:
             try:
@@ -1480,7 +1480,7 @@ class TriageApp:
             )
             record_recent_history(self._last_report, ai_text)
         self.notebook.select(self.txt_ai.master)
-        self.status_var.set("기존 결과 AI 재요약 완료")
+        self.status_var.set(self._t("st_reanalyze_done"))
         self._set_busy(False)
 
     def load_saved_json_report(self) -> None:
@@ -1507,7 +1507,7 @@ class TriageApp:
             messagebox.showerror("불러오기 오류", "지원되지 않는 JSON 형식입니다.")
             return
         self._restore_report_view(report, ai_summary, source_path=Path(selected))
-        self.status_var.set(f"저장된 JSON 불러옴: {Path(selected).name}")
+        self.status_var.set(self._t("st_loaded_json").format(name=Path(selected).name))
 
     def _load_history_entry(self, entry: dict) -> None:
         if self._hash_comparison_active():
@@ -1519,7 +1519,7 @@ class TriageApp:
         if not isinstance(report, dict):
             return
         self._restore_report_view(report, str(entry.get("ai_summary") or ""))
-        self.status_var.set(f"최근 이력 복원: {Path(str(entry.get('file') or '-')).name}")
+        self.status_var.set(self._t("st_loaded_hist").format(name=Path(str(entry.get('file') or '-')).name))
 
     def _restore_report_view(
         self, report: dict, ai_summary: str, *, source_path: Path | None = None
@@ -1591,7 +1591,7 @@ class TriageApp:
     def cancel_current_analysis(self) -> None:
         if self._cancel_event is not None and not self._cancel_event.is_set():
             self._cancel_event.set()
-            self.status_var.set("분석 중지 요청 중...")
+            self.status_var.set(self._t("st_stop_req"))
 
     def check_llm_health(self) -> None:
         url = self.llm_url_var.get().strip()
@@ -1651,7 +1651,7 @@ class TriageApp:
         if self._busy:
             return
         self._set_busy(True, cancellable=False)
-        self.status_var.set("내 PC 읽기 전용 보안 점검 중 (포트 / 시작프로그램 / Downloads)...")
+        self.status_var.set(self._t("st_pc_auditing"))
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
         analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
@@ -1664,7 +1664,7 @@ class TriageApp:
                 if llm_url and self._llm_ok and model:
                     self.root.after(
                         0,
-                        lambda: self.status_var.set(f"내 PC 점검 완료 — LLM({model}) 분석 중..."),
+                        lambda m=model: self.status_var.set(self._t("st_pc_llm").format(model=m)),
                     )
                     ai_summary = query_pc_audit_llm(pc_audit, base_url=llm_url, model=model)
                 self.root.after(0, lambda: self._render_pc_audit(pc_audit, ai_summary))
@@ -1821,7 +1821,7 @@ class TriageApp:
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         self._set_busy(True)
-        self.status_var.set(f"워크스페이스로 복사 및 SHA-256/SHA-512 확인 중: {src.name} ...")
+        self.status_var.set(self._t("st_ws_copying").format(name=src.name))
 
         def _worker() -> None:
             temporary: Path | None = None
@@ -2041,7 +2041,7 @@ class TriageApp:
         self._cancel_event = None
         self._set_busy(False)
         result = "SHA-256 일치" if matches else "SHA-256 불일치"
-        self.status_var.set(f"워크스페이스 복사 완료: {target.name} ({result})")
+        self.status_var.set(self._t("st_ws_done").format(name=target.name, result=result))
         messagebox.showinfo(
             "워크스페이스 복사 완료",
             f"Decepticon 워크스페이스로 복사했습니다:\n{target}\n\n"
@@ -2054,12 +2054,12 @@ class TriageApp:
             return
         if isinstance(self._last_report, dict) and self._last_report.get("kind") == "local_pc_audit":
             out = save_pc_baseline(self._last_report)
-            self.status_var.set(f"PC 기준선 저장 완료: {out.name}")
+            self.status_var.set(self._t("st_baseline_saved").format(name=out.name))
             messagebox.showinfo("기준선 저장", f"현재 PC 상태를 기준선으로 저장했습니다.\n{out}")
             return
 
         self._set_busy(True, cancellable=False)
-        self.status_var.set("현재 PC 상태를 기준선으로 수집 중...")
+        self.status_var.set(self._t("st_baseline_saving"))
         analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
 
         def _worker() -> None:
@@ -2074,7 +2074,7 @@ class TriageApp:
 
     def _on_baseline_saved(self, out: Path) -> None:
         self._set_busy(False)
-        self.status_var.set(f"PC 기준선 저장 완료: {out.name}")
+        self.status_var.set(self._t("st_baseline_saved").format(name=out.name))
         messagebox.showinfo("기준선 저장", f"현재 PC 상태를 기준선으로 저장했습니다.\n{out}")
 
     def toggle_folder_watch(self) -> None:
@@ -2083,7 +2083,7 @@ class TriageApp:
             self.btn_watch.set_text(self._t("btn_watch"))
             self.btn_watch.set_override_fill(None)
             self.watch_status_var.set("")
-            self.status_var.set("폴더 감시가 중지되었습니다.")
+            self.status_var.set(self._t("st_watch_stopped"))
             _LOG.info("Folder watch stopped")
             return
 
@@ -2106,7 +2106,7 @@ class TriageApp:
         self.btn_watch.set_text(self._t("btn_watch_stop"))
         self.btn_watch.set_override_fill(self.colors["success"])
         self.watch_status_var.set(self._t("watch_active").format(folder=watch_path.name))
-        self.status_var.set(f"실시간 폴더 감시 중: {watch_path} (새 실행/스크립트 자동 스캔)")
+        self.status_var.set(self._t("st_watching").format(path=watch_path))
         _LOG.info("Folder watch started: %s", watch_path)
         self.root.after(3000, self._poll_watch_dir)
 
@@ -2136,7 +2136,7 @@ class TriageApp:
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         self._set_busy(True)
-        self.status_var.set(f"[폴더 감시] 파일 확인 중: {target.name}")
+        self.status_var.set(self._t("st_watch_check").format(name=target.name))
 
         def _worker() -> None:
             try:
@@ -2164,7 +2164,7 @@ class TriageApp:
         self._cancel_event = None
         self._set_busy(False)
         if trusted:
-            self.status_var.set(f"[폴더 감시] 신뢰 예외 파일 건너뜀: {target.name}")
+            self.status_var.set(self._t("st_watch_skip").format(name=target.name))
             return
         self.file_var.set(str(target))
         use_ai = bool(
@@ -2182,7 +2182,7 @@ class TriageApp:
             return
         root_dir = Path(folder)
         self._set_busy(True)
-        self.status_var.set(f"폴더 일괄 점검 중: {root_dir} ...")
+        self.status_var.set(self._t("st_folder_auditing").format(path=root_dir))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         llm_url = self.llm_url_var.get().strip()
@@ -2205,7 +2205,7 @@ class TriageApp:
                 if llm_url:
                     self.root.after(
                         0,
-                        lambda: self.status_var.set(f"폴더 점검 완료 — LLM({model}) 배포 총평 생성 중..."),
+                        lambda m=model: self.status_var.set(self._t("st_folder_llm").format(model=m)),
                     )
                     ai_summary = query_folder_audit_llm(audit, base_url=llm_url, model=model)
                 self.root.after(0, lambda: self._render_folder_audit(audit, ai_summary))
@@ -2447,7 +2447,7 @@ class TriageApp:
             return
 
         self._set_busy(True)
-        self.status_var.set(f"SHA-256/SHA-512 기준 생성 중: {target} ...")
+        self.status_var.set(self._t("st_hash_creating").format(target=target))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         respect_gitignore = bool(self.respect_gitignore_var.get()) if target.is_dir() else False
@@ -2566,7 +2566,7 @@ class TriageApp:
             return
         self._set_busy(True)
         kind = "빠른 비교" if fast else "전체 해시 비교"
-        self.status_var.set(f"{kind} 중: {target} ...")
+        self.status_var.set(self._t("st_hash_comparing").format(kind=kind, target=target))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         self._active_hash_comparison = cancel_event
@@ -2727,7 +2727,7 @@ class TriageApp:
         expected_hash = normalized_hash
         algorithm = detected_algorithm
         self._set_busy(True)
-        self.status_var.set(f"외부 제공 {algorithm}와 비교 중: {target} ...")
+        self.status_var.set(self._t("st_hash_ext").format(algo=algorithm, target=target))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
 
@@ -2971,7 +2971,7 @@ class TriageApp:
         recheck_of: str,
     ) -> None:
         self._set_busy(True)
-        self.status_var.set(f"이전 검사 이력과 비교 중: {target} ...")
+        self.status_var.set(self._t("st_hash_hist").format(target=target))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
@@ -3404,7 +3404,7 @@ class TriageApp:
         _LOG.error("GUI error: %s", msg)
         self._cancel_event = None
         self._set_busy(False)
-        self.status_var.set(f"오류 발생: {msg}")
+        self.status_var.set(self._t("st_error").format(msg=msg))
         messagebox.showerror("분석 오류", msg)
 
     def _default_report_filename(self) -> str:
@@ -3533,10 +3533,10 @@ class TriageApp:
                 )
                 if len(written) > 1:
                     self.status_var.set(
-                        f"대용량 분할 웹 저장 완료: {written[0].name} 외 {len(written) - 1}개 파트"
+                        self._t("st_saved_split").format(name=written[0].name, count=len(written) - 1)
                     )
                 else:
-                    self.status_var.set(f"저장 완료: {out}")
+                    self.status_var.set(self._t("st_saved").format(path=out))
                 if messagebox.askyesno("HTML 저장 완료", f"웹 보고서를 저장했습니다.\n{written[0]}\n\n브라우저로 바로 열까요?"):
                     if os.name == "nt":
                         os.startfile(str(written[0]))  # type: ignore[attr-defined]
@@ -3631,7 +3631,7 @@ class TriageApp:
                         app_path,
                         json.dumps(app_payload, ensure_ascii=False, indent=2).encode("utf-8"),
                     )
-                    self.status_var.set(f"2개 파일 저장 완료: {app_path.name} / {all_path.name}")
+                    self.status_var.set(self._t("st_saved_two").format(app=app_path.name, all=all_path.name))
                     return
                 payload = {
                     "report": self._last_report,
@@ -3645,7 +3645,7 @@ class TriageApp:
             _LOG.error("Save failed: %s", exc)
             messagebox.showerror("저장 오류", f"결과를 저장하지 못했습니다:\n{exc}")
             return
-        self.status_var.set(f"저장 완료: {out}")
+        self.status_var.set(self._t("st_saved").format(path=out))
 
     def _hash_comparison_active(self) -> bool:
         return (
@@ -3681,7 +3681,7 @@ class TriageApp:
         self._set_text(self.txt_json, "")
         for text_widget in self.tool_result_texts.values():
             self._set_text(text_widget, "")
-        self.status_var.set("초기화되었습니다.")
+        self.status_var.set(self._t("st_cleared"))
 
 
 def _selftest() -> int:
