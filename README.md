@@ -8,7 +8,6 @@ Requires **zero third-party Python packages** or Docker, works offline on low-sp
 
 
 ![Static_Triage-GUI](./assets/screenshot.png)
-![Static_Triage-GUI Control Panel](./assets/screenshot_control_panel.png)
 
 ## Key Features
 
