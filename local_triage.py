@@ -44,6 +44,8 @@ from web_report_search import (
     extract_part_search_entries,
     search_css_and_highlight_js,
 )
+from batch_inspection import inspect_batch_script, redact_sensitive_values
+from source_inspection import inspect_python_source
 
 try:
     import winreg
@@ -644,6 +646,26 @@ MODEL_EXTENSIONS = {
     ".joblib",
     ".onnx",
 }
+PYTHON_SOURCE_EXTENSIONS = {".py"}
+BATCH_EXTENSIONS = {".bat", ".cmd"}
+SCRIPT_EXTENSIONS = {
+    ".py",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".vbs",
+    ".wsf",
+    ".sh",
+    ".bash",
+    ".zsh",
+}
+NON_PE_EXTENSIONS = SCRIPT_EXTENSIONS | MODEL_EXTENSIONS
+NON_PE_UNSUPPORTED_TOOLS = {"rea", "capa", "floss"}
 _DANGEROUS_PICKLE_MODULES = {
     "os",
     "posix",
@@ -994,7 +1016,13 @@ def run_selected_pipeline(
 
     stages: list[dict[str, Any]] = []
     started = time.perf_counter()
-    total_active = len(enabled_set)
+    target_suffix = target.suffix.lower()
+    skipped_for_format = (
+        NON_PE_UNSUPPORTED_TOOLS
+        if target_suffix in NON_PE_EXTENSIONS
+        else set()
+    )
+    total_active = sum(name not in skipped_for_format for name in enabled_set)
     active_step = 0
     file_hashes: dict[str, str] = {}
     try:
@@ -1057,8 +1085,41 @@ def run_selected_pipeline(
     pe_target = pe_core_path if pe_core_path is not None else work_target
     pe_size = pe_overlay_info["pe_core_size_bytes"] if pe_overlay_info is not None else file_size
 
+    source_inspection: dict[str, Any] | None = None
+    if target_suffix in PYTHON_SOURCE_EXTENSIONS:
+        if cancel_event is not None and cancel_event.is_set():
+            source_inspection = {
+                "status": "cancelled",
+                "format": "python",
+                "findings": [],
+                "error": "Cancelled by user.",
+            }
+        else:
+            source_inspection = inspect_python_source(
+                work_target,
+                max_bytes=analysis_limit,
+            )
+
+    batch_inspection: dict[str, Any] | None = None
+    if target_suffix in BATCH_EXTENSIONS:
+        if cancel_event is not None and cancel_event.is_set():
+            batch_inspection = {
+                "status": "cancelled",
+                "format": "batch",
+                "findings": [],
+                "error": "Cancelled by user.",
+            }
+        else:
+            batch_inspection = inspect_batch_script(
+                work_target,
+                max_bytes=analysis_limit,
+            )
+
     model_inspection: dict[str, Any] | None = None
-    if not (cancel_event is not None and cancel_event.is_set()) and target.suffix.lower() in MODEL_EXTENSIONS:
+    if (
+        not (cancel_event is not None and cancel_event.is_set())
+        and target_suffix in MODEL_EXTENSIONS
+    ):
         model_inspection = inspect_ai_model_file(work_target)
 
     report: dict[str, Any] = {
@@ -1075,8 +1136,46 @@ def run_selected_pipeline(
         report["pe_overlay"] = pe_overlay_info
     if model_inspection is not None:
         report["model_inspection"] = model_inspection
+    if source_inspection is not None:
+        report["source_inspection"] = source_inspection
+    if batch_inspection is not None:
+        report["batch_inspection"] = batch_inspection
     rea_data: dict[str, Any] = {"available": False, "status": "skipped", "reason": "Skipped (disabled in Control Panel)"}
     tools: dict[str, Any] = {}
+
+    if source_inspection is not None:
+        source_status = source_inspection["status"]
+        source_count = source_inspection.get("finding_count", 0)
+        stages.append({
+            "name": "python_source",
+            "status": source_status,
+            "duration_seconds": 0.0,
+            "summary": (
+                f"{source_count} static finding(s)"
+                if source_status == "ok"
+                else str(source_inspection.get("error", source_status))
+            ),
+        })
+    if batch_inspection is not None:
+        batch_status = batch_inspection["status"]
+        batch_count = batch_inspection.get("finding_count", 0)
+        stages.append({
+            "name": "batch_script",
+            "status": batch_status,
+            "duration_seconds": 0.0,
+            "summary": (
+                f"{batch_count} static indicator(s)"
+                if batch_status == "ok"
+                else str(batch_inspection.get("error", batch_status))
+            ),
+        })
+    if model_inspection is not None:
+        stages.append({
+            "name": "model_inspection",
+            "status": "ok",
+            "duration_seconds": 0.0,
+            "summary": "; ".join(model_inspection.get("findings") or []),
+        })
 
     try:
         # 1) Decepticon
@@ -1121,6 +1220,10 @@ def run_selected_pipeline(
             report["sha256"] = file_sha256
             report["sha512"] = file_sha512
             report["analysis_mode"] = analysis_mode
+            if source_inspection is not None:
+                report["source_inspection"] = source_inspection
+            if batch_inspection is not None:
+                report["batch_inspection"] = batch_inspection
             if pe_overlay_info is not None:
                 report["pe_overlay"] = pe_overlay_info
             if model_inspection is not None:
@@ -1133,7 +1236,19 @@ def run_selected_pipeline(
             })
 
         # 2) REA
-        if "rea" not in enabled_set:
+        if target_suffix in NON_PE_EXTENSIONS:
+            rea_data = {
+                "available": False,
+                "status": "not_applicable",
+                "reason": "Not applicable to script/model file formats.",
+            }
+            stages.append({
+                "name": "rea",
+                "status": "not_applicable",
+                "duration_seconds": 0.0,
+                "summary": rea_data["reason"],
+            })
+        elif "rea" not in enabled_set:
             stages.append({
                 "name": "rea",
                 "status": "skipped",
@@ -1196,15 +1311,29 @@ def run_selected_pipeline(
 
         # 3) CAPA, 4) FLOSS, 5) YARA
         ext_enabled = [name for name in TOOL_NAMES if name in enabled_set]
-        if ext_enabled:
+        not_applicable_tools = (
+            NON_PE_UNSUPPORTED_TOOLS
+            if target_suffix in NON_PE_EXTENSIONS
+            else set()
+        )
+        runnable_ext_enabled = [
+            name for name in ext_enabled if name not in not_applicable_tools
+        ]
+        if runnable_ext_enabled:
             def _report_ext(name: str, _idx: int, _total: int) -> None:
                 nonlocal active_step
                 active_step += 1
                 if progress_callback:
                     progress_callback(name, active_step, total_active)
 
-            pe_ext = [name for name in ("capa", "floss") if name in ext_enabled]
-            orig_ext = [name for name in ("yara",) if name in ext_enabled]
+            pe_ext = [
+                name
+                for name in ("capa", "floss")
+                if name in runnable_ext_enabled
+            ]
+            orig_ext = [
+                name for name in ("yara",) if name in runnable_ext_enabled
+            ]
             ext_tools: dict[str, Any] = {}
             if pe_ext:
                 ext_tools.update(
@@ -1232,7 +1361,15 @@ def run_selected_pipeline(
             ext_tools = {}
 
         for name in TOOL_NAMES:
-            if name not in enabled_set:
+            if name in not_applicable_tools:
+                tool_result = {
+                    "status": "not_applicable",
+                    "executable": "",
+                    "version": "",
+                    "summary": "Not applicable to script/model file formats.",
+                    "duration_seconds": 0.0,
+                }
+            elif name not in enabled_set:
                 tool_result = {
                     "status": "skipped",
                     "executable": "",
@@ -1264,6 +1401,7 @@ def run_selected_pipeline(
         "stages": stages,
         "duration_seconds": round(time.perf_counter() - started, 3),
     }
+    report["pipeline"]["analysis_status"] = summarize_analysis_status(stages)
     return {"report": report, "rea": rea_data}
 
 
@@ -1392,6 +1530,40 @@ def build_llm_triage_payload(report: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+_ANALYSIS_STATUS_LABELS = {
+    "complete": "완료",
+    "partial": "부분 완료",
+    "not_applicable": "해당 없음",
+    "failed": "실패",
+    "not_inspected": "미검사",
+}
+
+
+def summarize_analysis_status(stages: list[dict[str, Any]]) -> str:
+    """Summarize stages without treating N/A as failure."""
+    if not stages:
+        return "not_inspected"
+    applicable = [
+        stage
+        for stage in stages
+        if stage.get("status") != "not_applicable"
+    ]
+    if not applicable:
+        return "not_applicable"
+    statuses = {str(stage.get("status", "unknown")) for stage in applicable}
+    completed = "ok" in statuses
+    failed = bool(statuses & {"error", "timeout"})
+    uninspected = bool(
+        statuses
+        & {"skipped", "not_configured", "cancelled", "limited", "unknown"}
+    )
+    if failed:
+        return "partial" if completed else "failed"
+    if uninspected:
+        return "partial" if completed else "not_inspected"
+    return "complete"
+
+
 def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
     """Aggregate Decepticon risk and CAPA/FLOSS/YARA detections for overview UI."""
     decepticon_ran = "symbols" in report
@@ -1415,11 +1587,45 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         floss_obf = counts.get("decoded", 0) + counts.get("stack", 0) + counts.get("tight", 0)
 
     severity = "low"
-    stages = (report.get("pipeline") or {}).get("stages") or []
-    incomplete = any(
-        stage.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}
-        for stage in stages
-    ) or bool((report.get("pipeline") or {}).get("cancelled"))
+    pipeline = report.get("pipeline") or {}
+    stages = pipeline.get("stages") or []
+    analysis_status = pipeline.get("analysis_status")
+    if not analysis_status:
+        analysis_status = summarize_analysis_status(stages)
+    if analysis_status not in _ANALYSIS_STATUS_LABELS:
+        analysis_status = summarize_analysis_status(stages)
+    if pipeline.get("cancelled") and analysis_status == "complete":
+        analysis_status = "partial"
+    incomplete = bool(pipeline) and analysis_status in {
+        "partial",
+        "failed",
+        "not_inspected",
+    }
+    source_counts = (report.get("source_inspection") or {}).get("counts")
+    if not isinstance(source_counts, dict):
+        source_counts = {}
+    source_risk_findings = sum(
+        count
+        for category, count in source_counts.items()
+        if isinstance(count, int) and not isinstance(count, bool)
+        if category
+        in {
+            "dynamic_code",
+            "external_command",
+            "network_or_download",
+            "file_write_or_delete",
+            "hardcoded_secret",
+            "dangerous_deserialization",
+        }
+    )
+    batch_finding_count = (
+        (report.get("batch_inspection") or {}).get("finding_count", 0)
+    )
+    if not isinstance(batch_finding_count, int) or isinstance(
+        batch_finding_count,
+        bool,
+    ):
+        batch_finding_count = 0
     model_risk = str((report.get("model_inspection") or {}).get("risk_level") or "")
     if (
         yara_matches > 0
@@ -1433,6 +1639,8 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         or capa_rules > 0
         or floss_obf > 0
         or model_risk == "medium"
+        or source_risk_findings > 0
+        or batch_finding_count > 0
     ):
         severity = "medium"
     elif incomplete and not report.get("model_inspection"):
@@ -1444,8 +1652,15 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
         "yara_matches": yara_matches,
         "capa_rules": capa_rules,
         "floss_obfuscated": floss_obf,
+        "source_risk_findings": source_risk_findings,
+        "batch_findings": batch_finding_count,
         "severity": severity,
         "incomplete": incomplete,
+        "analysis_status": analysis_status,
+        "analysis_status_label": _ANALYSIS_STATUS_LABELS.get(
+            analysis_status,
+            _ANALYSIS_STATUS_LABELS["not_inspected"],
+        ),
     }
 
 
@@ -1617,6 +1832,9 @@ def build_developer_release_checklist(
     symbols = report.get("symbols") or {}
     interesting = report.get("interesting_strings") or {}
     risk_exp = explain_triage_risk(report, rea_data)
+    target_extension = Path(str(report.get("file") or "")).suffix.lower()
+    non_pe_file = target_extension in NON_PE_EXTENSIONS
+    batch_file = target_extension in BATCH_EXTENSIONS
 
     # Extract hardening rows from REA (raw rea_data or summarized report["rea"])
     hardening_rows: dict[str, str] = {}
@@ -1633,17 +1851,50 @@ def build_developer_release_checklist(
                 if prop and state:
                     hardening_rows[prop] = state
 
-    aslr = hardening_rows.get("dynamic_base") or ("enabled" if binary.get("pie") is True else ("disabled" if binary.get("pie") is False else "unknown"))
-    dep = hardening_rows.get("nx_compat") or ("enabled" if binary.get("nx") is True else ("disabled" if binary.get("nx") is False else "unknown"))
-    cfg = hardening_rows.get("guard_cf") or hardening_rows.get("cfg_instrumented") or "unknown"
+    aslr = (
+        "not_applicable"
+        if non_pe_file
+        else hardening_rows.get("dynamic_base")
+        or (
+            "enabled"
+            if binary.get("pie") is True
+            else ("disabled" if binary.get("pie") is False else "unknown")
+        )
+    )
+    dep = (
+        "not_applicable"
+        if non_pe_file
+        else hardening_rows.get("nx_compat")
+        or (
+            "enabled"
+            if binary.get("nx") is True
+            else ("disabled" if binary.get("nx") is False else "unknown")
+        )
+    )
+    cfg = (
+        "not_applicable"
+        if non_pe_file
+        else hardening_rows.get("guard_cf")
+        or hardening_rows.get("cfg_instrumented")
+        or "unknown"
+    )
     debug_rec = hardening_rows.get("debug_record_present", "unknown")
     signed = risk_exp["signed"]
+    signature_state = (
+        "not_applicable"
+        if batch_file
+        else "enabled"
+        if signed is True
+        else "disabled"
+        if signed is False
+        else "unknown"
+    )
 
     hardening_items = [
         ("ASLR (주소 공간 무작위화)", aslr),
         ("DEP / NX (데이터 실행 방지)", dep),
         ("CFG (제어 흐름 보호)", cfg),
-        ("디지털 서명 (Authenticode)", "enabled" if signed is True else ("disabled" if signed is False else "unknown")),
+        ("디지털 서명 (Authenticode)", signature_state),
     ]
 
     av_fp_risks: list[str] = []
@@ -1676,7 +1927,12 @@ def build_developer_release_checklist(
         recommendations.append("하드코딩된 키/토큰을 제거하고 외부 설정·환경변수로 분리하세요.")
 
     lines = ["=== [개발자 배포 전 보안·오탐 자가 점검] ==="]
-    status_map = {"enabled": "양호(적용됨)", "disabled": "미적용(개선 권장)", "unknown": "미확인"}
+    status_map = {
+        "enabled": "양호(적용됨)",
+        "disabled": "미적용(개선 권장)",
+        "unknown": "미확인",
+        "not_applicable": "해당 없음",
+    }
     lines.append("• 바이너리 보안 설정:")
     for label, state in hardening_items:
         lines.append(f"  - {label}: {status_map.get(state, state)}")
@@ -1685,6 +1941,8 @@ def build_developer_release_checklist(
         lines.extend(f"  - {item}" for item in av_fp_risks)
     else:
         lines.append("• 백신 오탐·노출 점검: 특이 오탐 유발 요소(패킹·평문 키 등) 없음")
+    if batch_file:
+        lines.append("• 배치 스크립트 서명 정책: 미검사")
     if recommendations:
         lines.append("• 개발 개선 권장:")
         lines.extend(f"  - {rec}" for rec in recommendations)
@@ -1693,6 +1951,7 @@ def build_developer_release_checklist(
         "hardening": dict(hardening_items),
         "av_fp_risks": av_fp_risks,
         "recommendations": recommendations,
+        "script_signature_policy": "not_checked" if batch_file else None,
         "formatted_text": "\n".join(lines),
     }
 
@@ -1876,6 +2135,108 @@ def format_unified_iocs_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _is_batch_script_target(target: Any) -> bool:
+    return (
+        isinstance(target, str)
+        and Path(target.replace("\\", "/")).suffix.lower()
+        in BATCH_EXTENSIONS
+    )
+
+
+def _batch_display_counts(
+    batch_result: dict[str, Any],
+) -> dict[str, Any]:
+    raw_counts = batch_result.get("counts") or {}
+    if not isinstance(raw_counts, dict):
+        return {}
+    counts = dict(raw_counts)
+    findings = batch_result.get("findings") or []
+    batch_calls = sum(
+        1
+        for finding in findings
+        if isinstance(finding, dict)
+        and finding.get("category") == "external_command"
+        and _is_batch_script_target(finding.get("execution_target"))
+    )
+    if batch_calls:
+        external_count = counts.get("external_command", 0)
+        if not isinstance(external_count, int) or isinstance(
+            external_count,
+            bool,
+        ):
+            external_count = 0
+        if external_count > batch_calls:
+            counts["external_command"] = external_count - batch_calls
+        else:
+            counts.pop("external_command", None)
+        counts["batch_script_call"] = batch_calls
+    return counts
+
+
+def format_batch_finding_details(
+    finding: dict[str, Any],
+    lang: str = "ko",
+) -> list[str]:
+    """Describe review steps for external-command indicators."""
+    if finding.get("category") != "external_command":
+        return []
+    line = finding.get("line", "-")
+    raw_preview = finding.get("command_preview")
+    if isinstance(raw_preview, str) and raw_preview:
+        preview = redact_sensitive_values(raw_preview)
+    elif lang != "ko":
+        preview = "No preview available"
+    else:
+        preview = "미리보기 없음"
+    raw_target = finding.get("execution_target")
+    if isinstance(raw_target, str) and raw_target:
+        target = redact_sensitive_values(raw_target)
+    elif lang != "ko":
+        target = "Unable to determine statically"
+    else:
+        target = "정적 패턴만으로 특정 불가"
+    is_batch_call = _is_batch_script_target(raw_target)
+    if lang != "ko":
+        return [
+            f"  - Location: line {line}",
+            "  - Command type: "
+            + (
+                "Batch script invocation"
+                if is_batch_call
+                else "External program invocation"
+            ),
+            f"  - Command preview (recognized secrets redacted): {preview}",
+            f"  - Execution target (estimated): {target}",
+            "  - Risk classification: Review required",
+            "  - Execution status: Not executed",
+            "  - Recommendation: "
+            + (
+                "Review the called batch script and forwarded arguments."
+                if is_batch_call
+                else "Confirm the command's purpose and target."
+            ),
+        ]
+    return [
+        f"  - 발견 위치: {line}행",
+        "  - 명령 종류: "
+        + (
+            "하위 배치 스크립트 호출"
+            if is_batch_call
+            else "외부 프로그램 호출"
+        ),
+        f"  - 명령 내용(민감정보 마스킹): {preview}",
+        f"  - 실행 대상(추정): {target}",
+        "  - 위험 분류: 검토 필요",
+        "  - 실행 여부: 실행하지 않음",
+        "  - 권장 조치: "
+        + (
+            "호출된 배치 스크립트의 내용과 전달 인수를 확인하세요."
+            if is_batch_call
+            else "명령의 목적과 실행 대상을 확인하세요."
+        ),
+    ]
+
+
 def build_actionable_guidance(
     report: dict[str, Any],
     rea_data: dict[str, Any] | None = None,
@@ -1984,10 +2345,98 @@ def build_actionable_guidance(
     entropy = packer.get("entropy", "-")
     signed = risk_exp["signed"]
     stages = (report.get("pipeline") or {}).get("stages") or []
-    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}]
+    incomplete = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") not in {"ok", "not_applicable"}
+    ]
 
     reasons = []
     actions = []
+    reasons.append(
+        f"• [정적 분석 상태: {overall['analysis_status_label']}] "
+        "적용 가능한 검사별 상태를 아래 실행 경과에서 확인하세요."
+    )
+    if overall["analysis_status"] == "complete":
+        reasons.append(
+            "  → 완료는 적용 가능한 정적 검사가 종료됐다는 뜻이며, "
+            "안전 보장이나 실행 동작 확인을 뜻하지 않습니다."
+        )
+    not_applicable = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") == "not_applicable"
+    ]
+    if not_applicable:
+        reasons.append(
+            f"• [해당 없음] {', '.join(not_applicable)}: "
+            "파일 형식상 적용 대상이 아닙니다."
+        )
+    non_pe_file = Path(target_path).suffix.lower() in NON_PE_EXTENSIONS
+    if non_pe_file:
+        reasons.append(
+            "• [해당 없음] ASLR / DEP / CFG는 PE 실행 파일이 아니므로 검사 대상이 아닙니다."
+        )
+    if incomplete:
+        reasons.append(
+            f"• [검사 미완료] {', '.join(incomplete)} 단계는 결과를 확인할 수 없습니다."
+        )
+    source_result = report.get("source_inspection")
+    if isinstance(source_result, dict):
+        if source_result.get("status") == "ok":
+            source_counts = source_result.get("counts") or {}
+            if not isinstance(source_counts, dict):
+                source_counts = {}
+            counts_text = ", ".join(
+                f"{name} {count}건"
+                for name, count in sorted(source_counts.items())
+            ) or "탐지 항목 없음"
+            reasons.append(
+                "• [Python 소스 정적 분석] AST 기반 검사 완료. "
+                "파일을 import하거나 실행하지 않았습니다.\n"
+                f"  → 점검 항목 결과: {counts_text}"
+            )
+        else:
+            source_error = source_result.get(
+                "error",
+                source_result.get("status", "unknown"),
+            )
+            reasons.append(f"• [Python 소스 정적 분석 미완료] {source_error}")
+    batch_result = report.get("batch_inspection")
+    if isinstance(batch_result, dict):
+        if batch_result.get("status") == "ok":
+            batch_counts = _batch_display_counts(batch_result)
+            category_labels = {
+                "powershell_execution": "PowerShell 실행",
+                "external_command": "외부 명령 실행",
+                "batch_script_call": "하위 배치 스크립트 호출",
+                "network_download": "네트워크/다운로드",
+                "system_configuration_change": "방화벽·서비스·시스템 설정 변경",
+                "admin_privilege": "관리자 권한 확인/요청",
+                "file_delete_or_overwrite": "파일 삭제·덮어쓰기",
+                "hardcoded_secret": "하드코딩된 비밀정보",
+            }
+            batch_summary = ", ".join(
+                f"{category_labels.get(name, name)} {count}건"
+                for name, count in sorted(batch_counts.items())
+            ) or "검사한 위험 패턴과 일치 항목 없음"
+            reasons.append(
+                "• [배치 파일 정적 검사] 실행 없이 알려진 명령 패턴만 "
+                "검사했습니다.\n"
+                f"  → 결과: {batch_summary}"
+            )
+            for finding in batch_result.get("findings") or []:
+                details = format_batch_finding_details(finding)
+                if details:
+                    reasons.append(
+                        "  → 외부 명령 실행 상세:\n" + "\n".join(details)
+                    )
+        else:
+            batch_error = batch_result.get(
+                "error",
+                batch_result.get("status", "unknown"),
+            )
+            reasons.append(f"• [배치 파일 정적 검사 미완료] {batch_error}")
     if overall["yara_matches"] > 0:
         reasons.append(
             f"• [YARA Match: {overall['yara_matches']}건] 지정된 YARA 시그니처 룰과 일치했습니다.\n"
@@ -2060,11 +2509,29 @@ def build_actionable_guidance(
         actions.append("1) [실행 금지] 이 파일을 더블클릭해 실행하지 마세요.")
         actions.append("2) [위치 확인 및 격리] '작업 ▾ → 파일 위치 열기'로 위치를 확인한 뒤, 출처가 불분명하면 삭제하거나 격리 폴더로 옮기세요.")
         actions.append("3) [추가 확인] '작업 ▾ → SHA-256 복사'로 평판을 조회하거나, 전문가 심층 분석이 필요하면 '워크스페이스 복사'를 이용하세요.")
+    elif (
+        isinstance(batch_result, dict)
+        and batch_result.get("status") == "ok"
+        and overall["batch_findings"] > 0
+    ):
+        actions.append(
+            "1) 보고서의 BAT 검사 결과와 줄 번호를 확인하고, "
+            "실행할 명령과 파일 출처를 검토하세요."
+        )
+        actions.append(
+            "2) 배치 파일은 실행하지 않았으므로, 실행 시 동작은 "
+            "검증되지 않았습니다."
+        )
     elif overall["severity"] == "medium":
         actions.append("1) [실행 보류] 공식 배포처에서 받은 파일이 맞는지 먼저 확인하세요.")
         actions.append("2) [정밀 확인] 백신(Windows Defender 등) 정밀 검사를 돌리거나, '저장'으로 보고서를 보관하세요.")
     elif overall["severity"] == "unknown":
         actions.append("1) 검사가 완료되지 않았습니다. 실행을 보류하고 미완료 단계를 확인하세요.")
+    elif isinstance(batch_result, dict) and batch_result.get("status") == "ok":
+        actions.append(
+            "1) 적용 가능한 기본 검사는 완료됐지만, 배치 파일은 실행하지 "
+            "않았습니다. 출처와 실행 명령을 확인하세요."
+        )
     else:
         actions.append("1) 현재 지표는 양호하지만, 인터넷에서 방금 받은 파일이라면 출처를 확인한 뒤 실행하세요.")
 
@@ -2072,7 +2539,10 @@ def build_actionable_guidance(
         actions.append(f"※ 참고: {', '.join(incomplete)} 도구가 완료되지 않았습니다. 전체 검사가 필요하면 [제어판]에서 경로·룰을 확인한 뒤 다시 실행하세요.")
 
     mode_note = "임시 복사본 안전 분석" if report.get("analysis_mode") == "safe_copy" else "읽기 전용 분석"
-    dev_checklist = build_developer_release_checklist(report, rea_data)["formatted_text"]
+    dev_checklist = build_developer_release_checklist(
+        report,
+        rea_data,
+    )["formatted_text"]
     return "\n".join([
         "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
         "1. 왜 탐지되었나요? (원인)",
@@ -2086,6 +2556,11 @@ def build_actionable_guidance(
         *actions,
         "",
         dev_checklist,
+        *(
+            ["최종 결과: 적용 가능한 검사 결과를 기준으로 판단하며, 실행 시 동작은 확인되지 않았습니다."]
+            if isinstance(source_result, dict) or isinstance(batch_result, dict)
+            else []
+        ),
         "",
         disclaimer,
     ])
@@ -2193,10 +2668,102 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
     rea_summary = report.get("rea") or {}
     signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
     stages = (report.get("pipeline") or {}).get("stages") or []
-    incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}]
+    incomplete = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") not in {"ok", "not_applicable"}
+    ]
 
     reasons = []
     actions = []
+    status_label = {
+        "complete": "Complete",
+        "partial": "Partially complete",
+        "not_applicable": "Not applicable",
+        "failed": "Failed",
+        "not_inspected": "Not inspected",
+    }.get(overall["analysis_status"], "Not inspected")
+    reasons.append(
+        f"• [Static analysis status: {status_label}] "
+        "Review each applicable stage in the pipeline results."
+    )
+    if overall["analysis_status"] == "complete":
+        reasons.append(
+            "  → Complete means applicable static checks finished; it does "
+            "not guarantee safety or verify runtime behavior."
+        )
+    not_applicable = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") == "not_applicable"
+    ]
+    if not_applicable:
+        reasons.append(
+            f"• [Not applicable] {', '.join(not_applicable)}: "
+            "these checks do not apply to this file format."
+        )
+    if Path(target_path).suffix.lower() in NON_PE_EXTENSIONS:
+        reasons.append(
+            "• [Not applicable] ASLR / DEP / CFG checks require "
+            "a PE executable."
+        )
+    if incomplete:
+        reasons.append(
+            "• [Incomplete] Results are unavailable for: "
+            f"{', '.join(incomplete)}."
+        )
+    source_result = report.get("source_inspection")
+    if isinstance(source_result, dict):
+        if source_result.get("status") == "ok":
+            reasons.append(
+                "• [Python source static analysis] AST checks completed "
+                "without importing or executing the file."
+            )
+        else:
+            source_error = source_result.get(
+                "error",
+                source_result.get("status", "unknown"),
+            )
+            reasons.append(
+                f"• [Python source analysis incomplete] {source_error}"
+            )
+    batch_result = report.get("batch_inspection")
+    if isinstance(batch_result, dict):
+        if batch_result.get("status") == "ok":
+            batch_counts = _batch_display_counts(batch_result)
+            category_labels = {
+                "powershell_execution": "PowerShell execution",
+                "external_command": "external command",
+                "batch_script_call": "child batch script invocation",
+                "network_download": "network/download",
+                "system_configuration_change": "system configuration change",
+                "admin_privilege": "administrator privilege",
+                "file_delete_or_overwrite": "file deletion/overwrite",
+                "hardcoded_secret": "hardcoded secret",
+            }
+            batch_summary = ", ".join(
+                f"{category_labels.get(name, name)} {count}"
+                for name, count in sorted(batch_counts.items())
+            ) or "no known command patterns matched"
+            reasons.append(
+                "• [Batch script static inspection] Known command patterns "
+                "were checked without executing the script.\n"
+                f"  → Result: {batch_summary}"
+            )
+            for finding in batch_result.get("findings") or []:
+                details = format_batch_finding_details(finding, lang="en")
+                if details:
+                    reasons.append(
+                        "  → External command details:\n" + "\n".join(details)
+                    )
+        else:
+            batch_error = batch_result.get(
+                "error",
+                batch_result.get("status", "unknown"),
+            )
+            reasons.append(
+                f"• [Batch script inspection incomplete] {batch_error}"
+            )
     if overall["yara_matches"] > 0:
         reasons.append(
             f"• [YARA Match: {overall['yara_matches']}] Matched configured YARA signature rules.\n"
@@ -2230,6 +2797,15 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
         actions.append("1) [Do Not Run] Avoid double-clicking or executing this file.")
         actions.append("2) [Locate & Quarantine] Use 'Actions ▾ → Open File Location', then delete or quarantine if untrusted.")
         actions.append("3) [Verify] Copy SHA-256 for reputation lookup or copy to Decepticon workspace for deeper review.")
+    elif (
+        isinstance(batch_result, dict)
+        and batch_result.get("status") == "ok"
+        and overall["batch_findings"] > 0
+    ):
+        actions.append(
+            "1) Review the reported batch line numbers and confirm the "
+            "purpose and target of each command."
+        )
     elif overall["severity"] == "medium":
         actions.append("1) [Hold Execution] Confirm the file came from an official, trusted publisher.")
         actions.append("2) [Scan Further] Run an antivirus full scan and save this report for reference.")
@@ -2253,6 +2829,14 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
         "",
         "3. How should I respond?",
         *actions,
+        *(
+            [
+                "Final result: based on applicable checks only; "
+                "runtime behavior was not verified."
+            ]
+            if isinstance(source_result, dict) or isinstance(batch_result, dict)
+            else []
+        ),
         "",
         disclaimer,
     ])
@@ -3503,6 +4087,11 @@ def render_markdown_report(
         if report.get("sha512"):
             lines.append(f"- **SHA-512**: `{report.get('sha512')}`")
         lines.append(f"- **Risk Score**: {report.get('symbols', {}).get('risk_score', 0)}")
+        if report.get("pipeline"):
+            overall = compute_overall_triage_summary(report)
+            lines.append(
+                f"- **Analysis Status**: {overall['analysis_status_label']}"
+            )
     if report.get("kind") not in {
         "file_integrity_baseline",
         "file_integrity_comparison",
@@ -3511,6 +4100,54 @@ def render_markdown_report(
         guidance = build_actionable_guidance(report, lang=lang)
         lines.append("\n## Recommended Next Steps\n")
         lines.append(guidance)
+    if isinstance(report.get("source_inspection"), dict):
+        source = report["source_inspection"]
+        lines.extend(
+            [
+                "\n## Python Source Static Inspection\n",
+                f"- **Status**: {source.get('status', 'unknown')}",
+                "- Source was not imported or executed.",
+            ]
+        )
+        if source.get("error"):
+            lines.append(f"- **Error**: {source['error']}")
+        for finding in source.get("findings") or []:
+            lines.append(
+                f"- `{finding.get('category', '-')}` "
+                f"(line {finding.get('line', '-')})"
+                f": {finding.get('detail', '-')}"
+            )
+    if isinstance(report.get("batch_inspection"), dict):
+        batch = report["batch_inspection"]
+        lines.extend(
+            [
+                "\n## Batch Script Static Inspection\n",
+                f"- **Status**: {batch.get('status', 'unknown')}",
+                "- Batch script was not executed.",
+            ]
+        )
+        if batch.get("error"):
+            lines.append(f"- **Error**: {batch['error']}")
+        for finding in batch.get("findings") or []:
+            lines.append(
+                f"- `{finding.get('category', '-')}` "
+                f"(line {finding.get('line', '-')})"
+                f": {finding.get('detail', '-')}"
+            )
+            lines.extend(
+                format_batch_finding_details(finding, lang="en")
+            )
+    if isinstance(report.get("model_inspection"), dict):
+        model = report["model_inspection"]
+        lines.extend(
+            [
+                "\n## AI Model Static Inspection\n",
+                f"- **Format**: {model.get('format', 'unknown')}",
+                f"- **Risk level**: {model.get('risk_level', 'unknown')}",
+                f"- **Safe to load**: {model.get('safe_to_load')}",
+            ]
+        )
+        lines.extend(f"- {item}" for item in model.get("findings") or [])
     if ai_summary:
         lines.append("\n## AI Summary\n")
         lines.append(ai_summary)
@@ -3530,7 +4167,11 @@ def render_markdown_report(
             lines.extend((f"{fence}json", serialized, fence, ""))
     pipeline = report.get("pipeline")
     if pipeline:
-        lines.append("\n## Five-Tool Run Progress\n")
+        lines.append("\n## Analysis Pipeline Progress\n")
+        lines.append(
+            f"- **Analysis status**: "
+            f"{compute_overall_triage_summary(report)['analysis_status_label']}"
+        )
         lines.append(f"- **Total duration**: {pipeline.get('duration_seconds', 0)} seconds")
         lines.append("| Order | Tool | Status | Duration (seconds) |")
         lines.append("|---:|---|---|---:|")
@@ -3648,7 +4289,7 @@ def _render_pipeline_html_table(report: dict[str, Any]) -> str:
         st = str(stage.get("status", "unknown"))
         badge_cls = (
             "badge-ok" if st == "ok"
-            else ("badge-skip" if st == "skipped"
+            else ("badge-skip" if st in {"skipped", "not_applicable"}
                   else ("badge-warn" if st in {"not_configured", "cancelled"} else "badge-err"))
         )
         rows.append(
@@ -3658,7 +4299,7 @@ def _render_pipeline_html_table(report: dict[str, Any]) -> str:
             f"<td>{esc(str(stage.get('summary', '')))}</td></tr>"
         )
     return (
-        f"<h2>5개 도구 실행 경과 (총 {pipeline.get('duration_seconds', 0.0)}초)</h2>"
+        f"<h2>분석 파이프라인 실행 경과 (총 {pipeline.get('duration_seconds', 0.0)}초)</h2>"
         "<table><thead><tr><th style='width:46px'>순서</th><th style='width:110px'>도구</th>"
         "<th style='width:110px'>상태</th><th style='width:76px'>소요</th><th>요약</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
@@ -3749,6 +4390,7 @@ def render_html_report(
             f"SHA-512: {report.get('sha512', '-')} | "
             f"Size: {report.get('size_bytes', 0)} bytes | "
             f"Modified (mtime_ns): {report.get('mtime_ns', '-')} | "
+            f"Status: {overall['analysis_status_label']} | "
             f"Decepticon Risk: {risk_txt} | YARA: {overall['yara_matches']} | "
             f"CAPA: {overall['capa_rules']} | FLOSS Obfuscated: {overall['floss_obfuscated']}"
         )

@@ -3064,7 +3064,7 @@ class TriageApp:
                 elif use_llm and not model:
                     ai_text = "[모델명이 비어 있습니다 — '설정 · AI' 탭에서 모델을 입력하거나 선택하세요.]"
                 elif not use_llm:
-                    ai_text = "[정적 파이프라인 실행 완료 — AI 요약을 보려면 '정적+AI'를 누르세요.]"
+                    ai_text = "[정적 분석 실행 종료 — 적용 가능한 검사 상태는 보고서를 확인하세요.]"
                 self.root.after(
                     0,
                     lambda: self._render_results(
@@ -3144,8 +3144,9 @@ class TriageApp:
             f"{risk_head} | YARA {overall['yara_matches']} · "
             f"CAPA {overall['capa_rules']} · FLOSS {overall['floss_obfuscated']}{trust_tag}"
         )
-        if overall["incomplete"]:
-            risk_summary += " [검사 미완료]"
+        if overall["batch_findings"]:
+            risk_summary += f" · BAT {overall['batch_findings']}"
+        risk_summary += f" [{overall['analysis_status_label']}]"
         sev = overall["severity"]
         risk_color = (
             t["success"]
@@ -3164,7 +3165,12 @@ class TriageApp:
             self.txt_static,
             lambda: (
                 self._format_static_detail(report)
-                if overall["decepticon_ran"]
+                if (
+                    overall["decepticon_ran"]
+                    or "source_inspection" in report
+                    or "batch_inspection" in report
+                    or "model_inspection" in report
+                )
                 else "[Decepticon 정적 분석 건너뜀]"
             ),
         )
@@ -3195,13 +3201,20 @@ class TriageApp:
         )
 
         stages = pipeline.get("stages", [])
-        successful = sum(stage.get("status") == "ok" for stage in stages)
+        applicable_stages = [
+            stage
+            for stage in stages
+            if stage.get("status") != "not_applicable"
+        ]
+        successful = sum(
+            stage.get("status") == "ok" for stage in applicable_stages
+        )
         elapsed = pipeline.get("duration_seconds", 0.0)
         msg_key = "pipeline_cancelled" if pipeline.get("cancelled") else "pipeline_complete"
         self.status_var.set(
             self._t(msg_key).format(
                 completed=successful,
-                total=len(stages),
+                total=len(applicable_stages),
                 elapsed=elapsed,
             )
         )
@@ -3229,7 +3242,11 @@ class TriageApp:
         self.check_llm_health()
 
     def _format_static_detail(self, report: dict) -> str:
-        from local_triage import build_developer_release_checklist, explain_triage_risk
+        from local_triage import (
+            build_developer_release_checklist,
+            explain_triage_risk,
+            format_batch_finding_details,
+        )
 
         lines: list[str] = []
         lines.extend(
@@ -3240,42 +3257,82 @@ class TriageApp:
             ]
         )
         rea_data = getattr(self, "_last_rea_data", None)
-        risk_exp = explain_triage_risk(report, rea_data)
         s = report.get("symbols", {})
-        lines.append(f"\n=== 위험 점수 산정 근거 (총 {s.get('risk_score', 0)}점) ===")
-        for note in risk_exp["context_notes"]:
-            lines.append(f"- {note}")
-        lines.append("\n" + build_developer_release_checklist(report, rea_data)["formatted_text"])
+        if "symbols" in report:
+            risk_exp = explain_triage_risk(report, rea_data)
+            lines.append(f"\n=== 위험 점수 산정 근거 (총 {s.get('risk_score', 0)}점) ===")
+            for note in risk_exp["context_notes"]:
+                lines.append(f"- {note}")
+            lines.append(
+                "\n"
+                + build_developer_release_checklist(
+                    report,
+                    rea_data,
+                )["formatted_text"]
+            )
         if "model_inspection" in report:
             mi = report["model_inspection"]
             lines.append(f"\n=== AI 모델 파일 정적 점검 ({mi.get('format', '-')}) ===")
             lines.append(f"- 위험 수준: {mi.get('risk_level', '-')} | 안전 로딩 여부: {mi.get('safe_to_load')}")
             for item in mi.get("findings") or []:
                 lines.append(f"- {item}")
+        if "source_inspection" in report:
+            source = report["source_inspection"]
+            lines.append("\n=== Python 소스 파일 정적 점검 ===")
+            lines.append(f"- 상태: {source.get('status', '-')}")
+            lines.append("- 파일을 import하거나 실행하지 않았습니다.")
+            if source.get("error"):
+                lines.append(f"- 오류: {source['error']}")
+            for item in source.get("findings") or []:
+                lines.append(
+                    f"- {item.get('category', '-')}: "
+                    f"line {item.get('line', '-')}: {item.get('detail', '-')}"
+                )
+        if "batch_inspection" in report:
+            batch = report["batch_inspection"]
+            lines.append("\n=== 배치 스크립트 정적 검사 ===")
+            lines.append(f"- 상태: {batch.get('status', '-')}")
+            lines.append("- 파일을 실행하지 않고 알려진 명령 패턴만 검사했습니다.")
+            if batch.get("error"):
+                lines.append(f"- 오류: {batch['error']}")
+            for item in batch.get("findings") or []:
+                lines.append(
+                    f"- {item.get('category', '-')}: "
+                    f"line {item.get('line', '-')}: {item.get('detail', '-')}"
+                )
+                lines.extend(format_batch_finding_details(item))
 
-        lines.append("\n=== 위험 API / 심볼 탐지 ===")
-        for key in ("command_exec", "dynamic_code", "network", "crypto", "anti_debug", "dangerous_c"):
-            vals = s.get(key) or []
-            if vals:
-                lines.append(f"- {key}: {', '.join(vals)}")
-        if s.get("risk_score", 0) == 0:
-            lines.append("- 탐지된 위험 API 없음")
+        if "symbols" in report:
+            lines.append("\n=== 위험 API / 심볼 탐지 ===")
+            for key in (
+                "command_exec",
+                "dynamic_code",
+                "network",
+                "crypto",
+                "anti_debug",
+                "dangerous_c",
+            ):
+                vals = s.get(key) or []
+                if vals:
+                    lines.append(f"- {key}: {', '.join(vals)}")
+            if s.get("risk_score", 0) == 0:
+                lines.append("- 탐지된 위험 API 없음")
 
-        lines.append("\n=== 추출된 주요 문자열 ===")
-        interesting = report.get("interesting_strings", {})
-        if not interesting:
-            lines.append("- 특이 문자열(URL/IP/시크릿 등) 없음")
-        else:
-            for cat, items in interesting.items():
-                lines.append(f"[{cat}] ({len(items)}건)")
-                for item in items:
-                    lines.append(f"  {item}")
+            lines.append("\n=== 추출된 주요 문자열 ===")
+            interesting = report.get("interesting_strings", {})
+            if not interesting:
+                lines.append("- 특이 문자열(URL/IP/시크릿 등) 없음")
+            else:
+                for cat, items in interesting.items():
+                    lines.append(f"[{cat}] ({len(items)}건)")
+                    for item in items:
+                        lines.append(f"  {item}")
 
-        hints = report.get("security_hints") or []
-        if hints:
-            lines.append("\n=== 보안·라이선스 키워드 평문 노출 ===")
-            for h in hints:
-                lines.append(f"  {h}")
+            hints = report.get("security_hints") or []
+            if hints:
+                lines.append("\n=== 보안·라이선스 키워드 평문 노출 ===")
+                for h in hints:
+                    lines.append(f"  {h}")
 
         if "script_preview" in report:
             lines.append("\n=== 스크립트 미리보기 ===")
@@ -3377,7 +3434,12 @@ class TriageApp:
                     )
                     static_part = (
                         self._format_static_detail(self._last_report)
-                        if "symbols" in self._last_report
+                        if (
+                            "symbols" in self._last_report
+                            or "source_inspection" in self._last_report
+                            or "batch_inspection" in self._last_report
+                            or "model_inspection" in self._last_report
+                        )
                         else "[Decepticon 정적 분석 건너뜀]"
                     )
                     text = (
@@ -3393,7 +3455,7 @@ class TriageApp:
                         text += "\n[도구별 결과]\n"
                         text += json.dumps(self._last_report["tools"], ensure_ascii=False, indent=2)
                     if self._last_report.get("pipeline"):
-                        text += "\n\n[5개 도구 실행 경과]\n"
+                        text += "\n\n[분석 파이프라인 실행 경과]\n"
                         text += json.dumps(self._last_report["pipeline"], ensure_ascii=False, indent=2)
                 write_atomic_bytes(out, text.encode("utf-8"))
             else:
