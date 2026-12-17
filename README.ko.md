@@ -102,8 +102,10 @@ AI 트리아지 요약을 사용하려면 아래 두 가지 방법 중 하나를
 
 ## 라이선스 및 면책 고지
 
-- 본 GUI 래퍼는 **Apache License 2.0** ([LICENSE](./LICENSE))을 따릅니다.
-- 연동되는 5개 오픈소스 도구 라이선스 (모두 Permissive 라이선스로 상호 호환):
+- **본 GUI 및 통합 래퍼**: **CC BY-NC-SA 4.0** ([LICENSE](./LICENSE))에 따라 배포됩니다.
+  - **개인·연구용 무료**: 파일/폴더/PC 점검, 폴더 감시, 해시 검사, AI 요약, 웹 미리보기, JSON/Markdown/TXT 저장 무료.
+  - **기업·상업용 / HTML 웹 보고서 저장**: 별도 기업용 라이선스(Ed25519 시리얼 인증)가 필요하며, 무단 상업적 활용 및 독점적 재배포는 금지됩니다.
+- 연동되는 5개 오픈소스 도구 라이선스 (번들링 없이 외부 연동, 각 원저작자 라이선스 유지):
   - **Decepticon**: Apache License 2.0
   - **REA (`rea-agents`)**: MIT License
   - **FLARE CAPA**: Apache License 2.0

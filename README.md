@@ -81,7 +81,7 @@ CAPA/FLOSS/YARA CLI executables must be prepared separately. Auto-detection chec
    ```bash
    python triage_gui.py
    ```
-   Or double-click `Start_GUI.vbs` / `Decepticon_보조분석_GUI.bat` on Windows.
+   Or double-click `Start_GUI.vbs` / `Static_Triage-GUI.bat` on Windows.
 
 ## Local LLM Setup (Optional)
 
@@ -91,7 +91,7 @@ To enable AI triage summaries, choose either option below:
 ### Option 1 — Ollama (Easiest, Recommended)
 1. Install Ollama from https://ollama.com/download.
 2. Run a model in your terminal (for example: `ollama run qwen3:8b`).
-3. The GUI defaults to `http://127.0.0.1:11434/v1` and `qwen3:8b`, so just click **LLM 확인** to connect.
+3. The GUI defaults to `http://127.0.0.1:11434/v1` and `qwen3:8b`, so just click **Check LLM** to connect.
 
 ### Option 2 — llama-server / Direct GGUF (Advanced)
 - Use [start_llm_example.bat](./start_llm_example.bat) with your `llama-server.exe` and `.gguf` model path (via arguments or `LLAMA_SERVER` / `GGUF_MODEL` environment variables) to serve on the default `http://127.0.0.1:11434/v1` endpoint.
@@ -105,8 +105,10 @@ Docker Desktop is only required if you also want to run the full `Decepticon` co
 
 ## License & Disclaimer
 
-- This GUI wrapper is distributed under the **Apache License 2.0** ([LICENSE](./LICENSE)).
-- Integrated 5 open-source tools (all permissive licenses, compatible with Apache 2.0):
+- **This GUI & Wrapper**: Distributed under **CC BY-NC-SA 4.0** ([LICENSE](./LICENSE)).
+  - **Free for Personal / Research Use**: File/folder/PC inspection, folder watch, hash checks, AI summaries, Web View preview, and JSON/Markdown/TXT export are free.
+  - **Commercial / Enterprise & HTML Web Report Export**: Requires a separate Enterprise license (Ed25519 serial activation). Unauthorized commercial use or proprietary redistribution is prohibited.
+- Integrated 5 open-source tools (external integration without bundling; each keeps its own upstream license):
   - **Decepticon**: Apache License 2.0
   - **REA (`rea-agents`)**: MIT License
   - **FLARE CAPA**: Apache License 2.0
