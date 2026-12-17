@@ -538,6 +538,25 @@ class ExtensionToolTests(unittest.TestCase):
         self.assertIn("GetProcAddress, LoadLibraryA, VirtualProtect", guidance)
         self.assertIn("CAPA 패킹 제한", guidance)
         self.assertIn("Signed Binary", guidance)
+        self.assertIn("개발자 배포 전 보안·오탐 자가 점검", guidance)
+
+    def test_build_developer_release_checklist_flags_hardening_and_av_fp_risks(self) -> None:
+        import local_triage
+
+        report = {
+            "binary": {"nx": False, "pie": False},
+            "packer": {"likely_packed": True, "packer": "UPX", "entropy": 7.9},
+            "symbols": {"dynamic_code": ["VirtualProtect"]},
+            "interesting_strings": {"secret": ["api_key=123"]},
+            "rea": {"available": True, "certificates": {"signed": False}},
+        }
+        chk = local_triage.build_developer_release_checklist(report)
+        self.assertEqual(chk["hardening"]["ASLR (주소 공간 무작위화)"], "disabled")
+        self.assertEqual(chk["hardening"]["DEP / NX (데이터 실행 방지)"], "disabled")
+        self.assertEqual(chk["hardening"]["디지털 서명 (Authenticode)"], "disabled")
+        self.assertGreaterEqual(len(chk["av_fp_risks"]), 4)
+        self.assertIn("/DYNAMICBASE", chk["formatted_text"])
+        self.assertIn("UPX", chk["formatted_text"])
 
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {

@@ -1359,6 +1359,96 @@ def explain_triage_risk(
     }
 
 
+def build_developer_release_checklist(
+    report: dict[str, Any],
+    rea_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Translate 5-tool static findings into an app-developer pre-release security & AV-FP checklist."""
+    binary = report.get("binary") or {}
+    packer = report.get("packer") or {}
+    symbols = report.get("symbols") or {}
+    interesting = report.get("interesting_strings") or {}
+    risk_exp = explain_triage_risk(report, rea_data)
+
+    # Extract hardening rows from REA (raw rea_data or summarized report["rea"])
+    hardening_rows: dict[str, str] = {}
+    rea_hardening = None
+    if isinstance(rea_data, dict) and rea_data.get("available"):
+        rea_hardening = (rea_data.get("checks") or {}).get("inspect-binary-hardening")
+    elif (report.get("rea") or {}).get("available"):
+        rea_hardening = (report.get("rea") or {}).get("hardening")
+    if isinstance(rea_hardening, dict):
+        for img in rea_hardening.get("images") or []:
+            for row in img.get("rows") or []:
+                prop = str(row.get("property") or "")
+                state = str(row.get("state") or "")
+                if prop and state:
+                    hardening_rows[prop] = state
+
+    aslr = hardening_rows.get("dynamic_base") or ("enabled" if binary.get("pie") is True else ("disabled" if binary.get("pie") is False else "unknown"))
+    dep = hardening_rows.get("nx_compat") or ("enabled" if binary.get("nx") is True else ("disabled" if binary.get("nx") is False else "unknown"))
+    cfg = hardening_rows.get("guard_cf") or hardening_rows.get("cfg_instrumented") or "unknown"
+    debug_rec = hardening_rows.get("debug_record_present", "unknown")
+    signed = risk_exp["signed"]
+
+    hardening_items = [
+        ("ASLR (주소 공간 무작위화)", aslr),
+        ("DEP / NX (데이터 실행 방지)", dep),
+        ("CFG (제어 흐름 보호)", cfg),
+        ("디지털 서명 (Authenticode)", "enabled" if signed is True else ("disabled" if signed is False else "unknown")),
+    ]
+
+    av_fp_risks: list[str] = []
+    recommendations: list[str] = []
+
+    if packer.get("likely_packed"):
+        p_name = packer.get("packer") or f"엔트로피 {packer.get('entropy', '-')}"
+        av_fp_risks.append(f"[백신 오탐 주의] 패킹 감지({p_name}) — UPX 등 패킹은 백신 휴리스틱 오탐의 주요 원인입니다.")
+        recommendations.append("배포용 빌드는 UPX 등 실행 압축을 피하고 비패킹 상태로 배포하는 것을 권장합니다.")
+    if signed is False:
+        av_fp_risks.append("[배포 신뢰도 주의] 코드 서명 없음 — SmartScreen·백신 평판 차단에 걸릴 수 있습니다.")
+        recommendations.append("가능하면 Authenticode 코드 서명을 적용하거나 SHA-256 해시를 함께 배포하세요.")
+    if aslr == "disabled":
+        recommendations.append("컴파일/링커 옵션에 ASLR(/DYNAMICBASE)을 활성화하세요.")
+    if dep == "disabled":
+        recommendations.append("컴파일/링커 옵션에 DEP(/NXCOMPAT)를 활성화하세요.")
+    if cfg == "disabled":
+        recommendations.append("민감한 네이티브 바이너리라면 Control Flow Guard(/guard:cf) 적용을 검토하세요.")
+    if debug_rec == "enabled":
+        av_fp_risks.append("[정보 노출 주의] 디버그 레코드(PDB 경로 등) 포함 — 로컬 빌드 경로 노출 가능.")
+        recommendations.append("릴리스 빌드 시 /PDBALTPATH 등으로 로컬 사용자 경로가 남지 않게 정리하세요.")
+
+    dyn_apis = set(symbols.get("dynamic_code") or [])
+    if dyn_apis & {"VirtualProtect", "VirtualAlloc", "CreateRemoteThread", "NtCreateThreadEx"}:
+        av_fp_risks.append(
+            f"[백신 행위감시 주의] 메모리 보호/원격 스레드 API({', '.join(sorted(dyn_apis))}) 포함."
+        )
+    if interesting.get("secret") or interesting.get("private_key"):
+        av_fp_risks.append("[민감 정보 주의] 바이너리/스크립트 내 키·토큰 패턴이 평문으로 포함되었습니다.")
+        recommendations.append("하드코딩된 키/토큰을 제거하고 외부 설정·환경변수로 분리하세요.")
+
+    lines = ["=== [개발자 배포 전 보안·오탐 자가 점검] ==="]
+    status_map = {"enabled": "양호(적용됨)", "disabled": "미적용(개선 권장)", "unknown": "미확인"}
+    lines.append("• 바이너리 보안 설정:")
+    for label, state in hardening_items:
+        lines.append(f"  - {label}: {status_map.get(state, state)}")
+    if av_fp_risks:
+        lines.append("• 백신 오탐·노출 점검:")
+        lines.extend(f"  - {item}" for item in av_fp_risks)
+    else:
+        lines.append("• 백신 오탐·노출 점검: 특이 오탐 유발 요소(패킹·평문 키 등) 없음")
+    if recommendations:
+        lines.append("• 개발 개선 권장:")
+        lines.extend(f"  - {rec}" for rec in recommendations)
+
+    return {
+        "hardening": dict(hardening_items),
+        "av_fp_risks": av_fp_risks,
+        "recommendations": recommendations,
+        "formatted_text": "\n".join(lines),
+    }
+
+
 def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str:
     """Format an extension tool tab with a human-readable summary above raw JSON."""
     lines = [
@@ -1727,6 +1817,7 @@ def build_actionable_guidance(
         actions.append(f"※ 참고: {', '.join(incomplete)} 도구가 완료되지 않았습니다. 전체 검사가 필요하면 [제어판]에서 경로·룰을 확인한 뒤 다시 실행하세요.")
 
     mode_note = "임시 복사본 안전 분석" if report.get("analysis_mode") == "safe_copy" else "읽기 전용 분석"
+    dev_checklist = build_developer_release_checklist(report, rea_data)["formatted_text"]
     return "\n".join([
         "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
         "1. 왜 탐지되었나요? (원인)",
@@ -1738,6 +1829,8 @@ def build_actionable_guidance(
         "",
         "3. 어떻게 대응하나요? (실행 방법)",
         *actions,
+        "",
+        dev_checklist,
         "",
         disclaimer,
     ])
