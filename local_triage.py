@@ -275,7 +275,10 @@ def discover_tool_executables(
     }
     managed_candidates = {
         "capa": (_BASE_DIR / "managed_tools" / "capa" / "capa.exe",),
-        "floss": (_BASE_DIR / "managed_tools" / "floss" / "floss.exe",),
+        "floss": (
+            _BASE_DIR / "managed_tools" / "floss_venv" / "Scripts" / "python.exe",
+            _BASE_DIR / "managed_tools" / "floss" / "floss.exe",
+        ),
         "yara": (
             _BASE_DIR / "managed_tools" / "yara" / "yara64.exe",
             _BASE_DIR / "managed_tools" / "yara" / "yara.exe",
@@ -317,15 +320,21 @@ def _resolve_tool_executable(name: str, configured_path: str) -> Path | None:
     return Path(discovered) if discovered else None
 
 
-def _tool_version(executable: Path) -> tuple[str, str]:
+def _tool_command_prefix(name: str, executable: Path) -> list[str]:
+    if name == "floss" and executable.stem.lower().startswith("python"):
+        return [str(executable), "-m", "floss"]
+    return [str(executable)]
+
+
+def _tool_version(executable: Path, name: str = "") -> tuple[str, str]:
     try:
         proc = subprocess.run(
-            [str(executable), "--version"],
+            [*_tool_command_prefix(name, executable), "--version"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -461,7 +470,7 @@ def _execute_extension_tool(
         return result
     result["executable"] = str(executable)
 
-    version, version_error = _tool_version(executable)
+    version, version_error = _tool_version(executable, name) if name == "floss" else _tool_version(executable)
     if version:
         result["version"] = version
     if version_error:
@@ -471,7 +480,7 @@ def _execute_extension_tool(
     if name == "capa":
         args = [str(executable), "--json", target_path]
     elif name == "floss":
-        args = [str(executable), "--quiet", "--json", target_path]
+        args = [*_tool_command_prefix("floss", executable), "--quiet", "--json", target_path]
     else:
         raw_rules = yara_rules_path.strip() or default_yara_rules_path()
         rules_dir = Path(raw_rules).expanduser() if raw_rules else None

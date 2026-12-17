@@ -473,6 +473,36 @@ class ExtensionToolTests(unittest.TestCase):
             self.assertEqual(len(core_bytes), pe_end)
             self.assertEqual(struct.unpack_from("<II", core_bytes, cert_dd_off), (0, 0))
 
+    def test_floss_python_executable_runs_as_module(self) -> None:
+        import local_triage
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            py = root / "managed_tools" / "floss_venv" / "Scripts" / "python.exe"
+            py.parent.mkdir(parents=True)
+            py.write_bytes(b"py")
+            target = root / "sample.exe"
+            target.write_bytes(b"sample")
+            completed = subprocess.CompletedProcess(
+                args=[str(py), "-m", "floss"],
+                returncode=0,
+                stdout=json.dumps({"strings": {"static_strings": [], "decoded_strings": []}}),
+                stderr="",
+            )
+            with (
+                patch.object(local_triage, "_BASE_DIR", root),
+                patch("local_triage.shutil.which", return_value=None),
+                patch.dict(os.environ, {}, clear=True),
+                patch("local_triage._tool_version", return_value=("3.2.0", "")),
+                patch("local_triage.subprocess.run", return_value=completed) as run,
+            ):
+                result = _run_extension_tool("floss", target, "", "")
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(
+            run.call_args[0][0][:3], [str(py.resolve()), "-m", "floss"]
+        )
+
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {
             "file": "sample.exe",
