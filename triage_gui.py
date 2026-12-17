@@ -3229,6 +3229,8 @@ class TriageApp:
         self.check_llm_health()
 
     def _format_static_detail(self, report: dict) -> str:
+        from local_triage import explain_triage_risk
+
         lines: list[str] = []
         lines.extend(
             [
@@ -3237,8 +3239,13 @@ class TriageApp:
                 f"SHA-512: {report.get('sha512', '-')}",
             ]
         )
+        risk_exp = explain_triage_risk(report, getattr(self, "_last_rea_data", None))
         s = report.get("symbols", {})
-        lines.append("=== 위험 API / 심볼 탐지 ===")
+        lines.append(f"\n=== 위험 점수 산정 근거 (총 {s.get('risk_score', 0)}점) ===")
+        for note in risk_exp["context_notes"]:
+            lines.append(f"- {note}")
+
+        lines.append("\n=== 위험 API / 심볼 탐지 ===")
         for key in ("command_exec", "dynamic_code", "network", "crypto", "anti_debug", "dangerous_c"):
             vals = s.get(key) or []
             if vals:

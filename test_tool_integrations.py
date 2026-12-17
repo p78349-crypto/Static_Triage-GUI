@@ -503,6 +503,42 @@ class ExtensionToolTests(unittest.TestCase):
             run.call_args[0][0][:3], [str(py.resolve()), "-m", "floss"]
         )
 
+    def test_explain_triage_risk_breaks_down_packer_stub_and_signature_context(self) -> None:
+        import local_triage
+
+        report = {
+            "file": "C:\\Downloads\\rufus-4.15p.exe",
+            "sha256": "abc",
+            "packer": {"likely_packed": True, "packer": "UPX", "entropy": 7.98},
+            "symbols": {
+                "dynamic_code": ["GetProcAddress", "LoadLibraryA", "VirtualProtect"],
+                "risk_score": 9,
+            },
+            "rea": {"available": True, "certificates": {"signed": True, "count": 1}},
+            "tools": {
+                "capa": {
+                    "status": "ok",
+                    "output": {
+                        "rules": {
+                            "packed with UPX": {"meta": {"namespace": "anti-analysis/packer/upx"}},
+                            "(internal) packer file limitation": {},
+                        }
+                    },
+                }
+            },
+        }
+        explained = local_triage.explain_triage_risk(report)
+        self.assertEqual(explained["risk_score"], 9)
+        self.assertTrue(explained["packer_stub_likely"])
+        self.assertTrue(explained["capa_packer_limited"])
+        self.assertTrue(explained["signed"])
+        self.assertEqual(explained["breakdown"][0]["delta"], 9)
+
+        guidance = local_triage.build_actionable_guidance(report, lang="ko")
+        self.assertIn("GetProcAddress, LoadLibraryA, VirtualProtect", guidance)
+        self.assertIn("CAPA 패킹 제한", guidance)
+        self.assertIn("Signed Binary", guidance)
+
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {
             "file": "sample.exe",

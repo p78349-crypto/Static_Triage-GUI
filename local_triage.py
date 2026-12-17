@@ -1201,6 +1201,164 @@ def compute_overall_triage_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SYMBOL_SCORE_WEIGHTS = (
+    ("command_exec", "명령/프로세스 실행 API", 4),
+    ("dynamic_code", "동적 코드 로딩·메모리 API", 3),
+    ("dangerous_c", "메모리 취약 가능 C 함수", 3),
+    ("network", "네트워크 통신 API", 2),
+    ("anti_debug", "안티디버깅 API", 2),
+    ("crypto", "암호화 API", 1),
+    ("sanitizers", "보안 새니타이저(-)", -2),
+)
+_PACKER_STUB_APIS = {
+    "LoadLibraryA",
+    "LoadLibraryW",
+    "GetProcAddress",
+    "VirtualProtect",
+    "VirtualAlloc",
+}
+
+
+def explain_triage_risk(
+    report: dict[str, Any],
+    rea_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Explain why the triage risk score occurred and how packer/signature/CAPA context affects it."""
+    symbols = report.get("symbols") or {}
+    decepticon_ran = "symbols" in report
+    risk_score = symbols.get("risk_score", 0) if decepticon_ran else None
+
+    breakdown: list[dict[str, Any]] = []
+    if decepticon_ran:
+        for key, label, weight in _SYMBOL_SCORE_WEIGHTS:
+            items = [str(x) for x in (symbols.get(key) or [])]
+            if not items:
+                continue
+            delta = len(items) * weight
+            breakdown.append(
+                {
+                    "category": key,
+                    "label": label,
+                    "weight": weight,
+                    "count": len(items),
+                    "delta": delta,
+                    "items": items,
+                }
+            )
+
+    packer = report.get("packer") or {}
+    likely_packed = bool(packer.get("likely_packed"))
+    packer_name = str(packer.get("packer") or "").strip()
+    entropy = packer.get("entropy")
+
+    dyn_items = {str(x) for x in (symbols.get("dynamic_code") or [])}
+    other_risky = any(
+        bool(symbols.get(k))
+        for k in ("command_exec", "dangerous_c", "network", "anti_debug")
+    )
+    packer_stub_likely = (
+        likely_packed
+        and bool(dyn_items)
+        and dyn_items.issubset(_PACKER_STUB_APIS)
+        and not other_risky
+    )
+
+    tools = report.get("tools") or {}
+    capa_res = tools.get("capa") or {}
+    capa_rules_dict: dict[str, Any] = {}
+    if capa_res.get("status") == "ok" and isinstance(capa_res.get("output"), dict):
+        capa_rules_dict = capa_res["output"].get("rules") or {}
+
+    capa_packer_limited = any(
+        "packer file limitation" in r.lower() or r.lower().startswith("packed with ")
+        for r in capa_rules_dict
+    ) or "appears to be packed" in str(capa_res.get("stderr") or "").lower()
+
+    capa_attck: list[str] = []
+    seen_attck: set[str] = set()
+    for r_data in capa_rules_dict.values():
+        meta = (r_data or {}).get("meta") if isinstance(r_data, dict) else None
+        if not isinstance(meta, dict):
+            continue
+        for entry in meta.get("att&ck") or []:
+            if isinstance(entry, dict):
+                tactic = str(entry.get("tactic") or "")
+                technique = str(entry.get("technique") or "")
+                eid = str(entry.get("id") or "")
+                text = " / ".join(p for p in (tactic, technique) if p)
+                if eid:
+                    text = f"{text} ({eid})" if text else eid
+            else:
+                text = str(entry)
+            if text and text not in seen_attck:
+                seen_attck.add(text)
+                capa_attck.append(text)
+
+    # Extract signature & hardening status from either report["rea"] summary or raw rea_data
+    signed: bool | None = None
+    authenticode_verified = False
+    rea_summary = report.get("rea") or {}
+    if rea_summary.get("available"):
+        cert_s = rea_summary.get("certificates") or {}
+        if "signed" in cert_s:
+            signed = bool(cert_s.get("signed"))
+            authenticode_verified = bool(cert_s.get("authenticode_verified"))
+    elif isinstance(rea_data, dict) and rea_data.get("available"):
+        cert_raw = (rea_data.get("checks") or {}).get("inspect-pe-certificates")
+        if isinstance(cert_raw, dict):
+            signed = bool(cert_raw.get("certificates") or cert_raw.get("has_certificate_table"))
+            authenticode_verified = bool(cert_raw.get("authenticode_verified"))
+
+    context_notes: list[str] = []
+    if breakdown:
+        parts = [
+            f"{b['label']} {b['count']}건({b['delta']:+d}점: {', '.join(b['items'][:5])})"
+            for b in breakdown
+        ]
+        context_notes.append(f"위험 점수({risk_score}점) 산정 내역: " + " + ".join(parts))
+    elif decepticon_ran:
+        context_notes.append("위험 점수(0점): 탐지된 고위험 API 심볼이 없습니다.")
+
+    if packer_stub_likely:
+        p_label = packer_name or f"엔트로피 {entropy}"
+        context_notes.append(
+            f"패킹 맥락 해석: {p_label} 패킹 환경에서 언패커 스텁이 실행 시 사용하는 기본 API"
+            f"({', '.join(sorted(dyn_items))})만 탐지되었으며, 명령 실행·네트워크·안티디버깅 API는 없습니다."
+        )
+    if capa_packer_limited:
+        context_notes.append(
+            "CAPA 분석 제한: 패킹으로 인해 CAPA가 실제 내부 로직이 아닌 언패커 스텁 위주로만 분석했습니다(언패킹 후 재검사 시 상세 행위 확인 가능)."
+        )
+    if signed is True:
+        context_notes.append(
+            "디지털 서명: 유효한 코드 서명 테이블/Authenticode 서명이 확인되었습니다(정상 유틸리티 가능성 참고)."
+            if authenticode_verified
+            else "디지털 서명: PE 인증서 테이블이 존재합니다(서명자/유효성은 Windows 속성에서 추가 확인 가능)."
+        )
+    elif signed is False:
+        context_notes.append("디지털 서명: 코드 서명이 확인되지 않았습니다.")
+
+    overlay = report.get("pe_overlay")
+    if isinstance(overlay, dict):
+        orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
+        core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
+        ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
+        context_notes.append(
+            f"대용량 PE 분리 분석: 전체 {orig_mib:.1f} MiB 중 PE 실행 코드({core_mib:.2f} MiB)로 Decepticon·REA·CAPA·FLOSS를 수행하고, "
+            f"Overlay({ov_mib:.1f} MiB) 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+        )
+
+    return {
+        "risk_score": risk_score,
+        "breakdown": breakdown,
+        "packer_stub_likely": packer_stub_likely,
+        "capa_packer_limited": capa_packer_limited,
+        "capa_attck": capa_attck[:8],
+        "signed": signed,
+        "context_notes": context_notes,
+    }
+
+
 def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str:
     """Format an extension tool tab with a human-readable summary above raw JSON."""
     lines = [
@@ -1217,10 +1375,31 @@ def format_extension_tool_display(name: str, tool_result: dict[str, Any]) -> str
     if tool_result.get("status") == "ok":
         output = tool_result.get("output")
         if name == "capa" and isinstance(output, dict):
-            rules = list((output.get("rules") or {}).keys())
+            rules_dict = output.get("rules") or {}
+            rules = list(rules_dict.keys())
+            if "appears to be packed" in str(tool_result.get("stderr") or "").lower() or any(
+                "packer file limitation" in r.lower() for r in rules
+            ):
+                lines.append("\n[주의] 패킹된 바이너리로 감지되어 언패커 스텁 위주의 제한된 행위만 탐지되었을 수 있습니다.")
             lines.append(f"\n[탐지된 기능 ({len(rules)}건)]")
             for r in rules:
-                lines.append(f"  - {r}")
+                meta = (rules_dict.get(r) or {}).get("meta") if isinstance(rules_dict.get(r), dict) else None
+                tags: list[str] = []
+                if isinstance(meta, dict):
+                    ns = str(meta.get("namespace") or "").strip()
+                    if ns:
+                        tags.append(ns)
+                    attck = meta.get("att&ck") or []
+                    if attck:
+                        first = attck[0]
+                        if isinstance(first, dict):
+                            eid = str(first.get("id") or "")
+                            tech = str(first.get("technique") or "")
+                            tags.append(f"{tech} {eid}".strip())
+                        else:
+                            tags.append(str(first))
+                suffix = f"  [{', '.join(tags)}]" if tags else ""
+                lines.append(f"  - {r}{suffix}")
         elif name == "floss":
             fs = summarize_floss_output(output, limit=None, max_str_len=None)
             cnt = fs["counts"]
@@ -1461,11 +1640,11 @@ def build_actionable_guidance(
     target_path = str(report.get("file") or "-")
     sha256 = str(report.get("sha256") or "-")
     overall = compute_overall_triage_summary(report)
+    risk_exp = explain_triage_risk(report, rea_data)
     packer = report.get("packer") or {}
     likely_packed = bool(packer.get("likely_packed"))
     entropy = packer.get("entropy", "-")
-    rea_summary = report.get("rea") or {}
-    signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
+    signed = risk_exp["signed"]
     stages = (report.get("pipeline") or {}).get("stages") or []
     incomplete = [st["name"].upper() for st in stages if st.get("status") in {"not_configured", "error", "timeout", "cancelled", "limited"}]
 
@@ -1476,21 +1655,53 @@ def build_actionable_guidance(
             f"• [YARA Match: {overall['yara_matches']}건] 지정된 YARA 시그니처 룰과 일치했습니다.\n"
             "  → 쉬운 설명: 이미 알려진 악성·의심 파일의 특징(패턴)과 똑같은 부분이 발견되었습니다."
         )
+    if risk_exp["breakdown"] or overall["capa_rules"] > 0 or overall["floss_obfuscated"] > 0:
+        score_text = f"{overall['risk_score']}점" if overall["risk_score"] is not None else "-"
+        breakdown_str = "; ".join(
+            f"{b['label']} {b['count']}건({b['delta']:+d}: {', '.join(b['items'][:4])})"
+            for b in risk_exp["breakdown"]
+        )
+        detail_line = f"  → 점수 산정 근거: {breakdown_str}" if breakdown_str else ""
+        attck_line = (
+            f"\n  → CAPA ATT&CK: {', '.join(risk_exp['capa_attck'][:5])}"
+            if risk_exp["capa_attck"]
+            else ""
+        )
+        reasons.append(
+            f"• [Capability / Risk API] Decepticon 위험점수 {score_text}, "
+            f"CAPA 탐지 {overall['capa_rules']}건, FLOSS 난독화 문자열 {overall['floss_obfuscated']}건.\n"
+            + (detail_line + attck_line if detail_line or attck_line else "  → 쉬운 설명: 인터넷 통신, 파일 수정, 다른 프로그램 실행 등 민감한 기능이 들어 있습니다.")
+        )
     if likely_packed:
+        stub_hint = (
+            "  → 쉬운 설명: UPX 등 패킹 언패커 스텁에서 흔히 쓰이는 동적 로딩 API가 감지되었으며, 패킹으로 인해 내부 실제 코드는 정적 분석에서 가려져 있습니다."
+            if risk_exp["packer_stub_likely"]
+            else "  → 쉬운 설명: 파일 내부가 압축/암호화되어 있어 정적 분석만으로는 실제 동작을 100% 보기 어렵습니다."
+        )
         reasons.append(
             f"• [Likely Packed / Entropy: {entropy}] 파일이 압축되거나 암호화(패킹)되었을 가능성이 높습니다.\n"
-            "  → 쉬운 설명: 파일 내부가 숨겨져 있어 정적 분석만으로는 실제 동작을 100% 보기 어렵습니다."
+            + stub_hint
         )
-    if overall["capa_rules"] > 0 or (overall["risk_score"] is not None and overall["risk_score"] >= 5):
+    if risk_exp["capa_packer_limited"]:
         reasons.append(
-            f"• [Capability / Risk API] Decepticon 위험점수 {overall['risk_score'] if overall['risk_score'] is not None else '-'}, "
-            f"CAPA 탐지 {overall['capa_rules']}건, FLOSS 난독화 문자열 {overall['floss_obfuscated']}건.\n"
-            "  → 쉬운 설명: 인터넷 통신, 파일 수정, 다른 프로그램 실행 등 민감한 기능이 들어 있습니다."
+            "• [CAPA 패킹 제한] CAPA가 패킹으로 인해 실제 내부 기능 대신 언패커 스텁 위주로만 분석했습니다(언패킹 후 재분석 시 상세 확인 가능)."
         )
-    if signed is False:
+    if signed is True:
+        reasons.append(
+            "• [Signed Binary] 코드 서명(Authenticode/인증서 테이블)이 확인되었습니다.\n"
+            "  → 쉬운 설명: 공식 서명이 있는 정상 유틸리티일 가능성도 높으므로 게시자/출처를 함께 확인하세요."
+        )
+    elif signed is False:
         reasons.append(
             "• [Unsigned Binary] 유효한 디지털 서명(Authenticode)이 확인되지 않았습니다.\n"
             "  → 쉬운 설명: 누가 만든 파일인지 공식 서명이 없어 출처 확인이 필요합니다."
+        )
+    if "pe_overlay" in report:
+        ov = report["pe_overlay"]
+        reasons.append(
+            f"• [대용량 PE 분리 분석] 전체 {ov.get('original_size_bytes', 0) / (1024 * 1024):.1f} MiB 중 "
+            f"PE 코어({ov.get('pe_core_size_bytes', 0) / (1024 * 1024):.2f} MiB)로 정적/행위 분석을 수행하고, "
+            f"Overlay 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
         )
     if not reasons and overall["severity"] == "unknown":
         reasons.append("• [검사 미완료] 일부 분석이 완료되지 않아 안전 여부를 판단할 수 없습니다.")
