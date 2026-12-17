@@ -558,6 +558,36 @@ class ExtensionToolTests(unittest.TestCase):
         self.assertIn("/DYNAMICBASE", chk["formatted_text"])
         self.assertIn("UPX", chk["formatted_text"])
 
+    def test_cli_dev_check_prints_checklist_instead_of_raw_json(self) -> None:
+        import io
+        import sys
+        import local_triage
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sample = Path(temp_dir) / "sample.exe"
+            sample.write_bytes(b"hello")
+            fake_analysis = {
+                "report": {
+                    "file": str(sample),
+                    "binary": {"nx": True, "pie": True},
+                    "packer": {"likely_packed": False},
+                    "symbols": {"dynamic_code": [], "risk_score": 0},
+                    "interesting_strings": {},
+                },
+                "rea": {"available": False},
+            }
+            stdout = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["local_triage.py", str(sample), "--tools", "decepticon", "--dev-check"]),
+                patch("local_triage.run_selected_pipeline", return_value=fake_analysis),
+                patch.object(sys, "stdout", stdout),
+            ):
+                rc = local_triage.main()
+        self.assertEqual(rc, 0)
+        out = stdout.getvalue()
+        self.assertIn("개발자 배포 전 보안·오탐 자가 점검", out)
+        self.assertNotIn('"binary": {', out)
+
     def test_llm_payload_compacts_large_capa_and_floss_outputs(self) -> None:
         report = {
             "file": "sample.exe",

@@ -4174,6 +4174,11 @@ def main() -> int:
         action="store_true",
         help="임시 복사본 대신 원본 파일 직접 읽기 전용 분석",
     )
+    parser.add_argument(
+        "--dev-check",
+        action="store_true",
+        help="전체 JSON 대신 위험 점수 근거와 개발자 배포 전 보안·오탐 자가 점검만 출력",
+    )
     args = parser.parse_args()
 
     target = Path(args.target).expanduser().resolve()
@@ -4210,6 +4215,7 @@ def main() -> int:
         print(f"오류: 파일 또는 폴더를 찾을 수 없습니다 -> {target}", file=sys.stderr)
         return 1
 
+    rea_data: dict[str, Any] | None = None
     if args.all_tools or args.tools.strip():
         selected: list[str] = (
             list(ALL_PIPELINE_TOOLS)
@@ -4229,12 +4235,27 @@ def main() -> int:
             use_safe_copy=not args.no_safe_copy,
         )
         report = analysis["report"]
-        print("=== [1] 5-Tool 파이프라인 분석 결과 ===")
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        rea_data = analysis.get("rea")
+        if args.dev_check:
+            risk_exp = explain_triage_risk(report, rea_data)
+            print("=== [위험 점수 산정 근거 및 맥락] ===")
+            for note in risk_exp["context_notes"]:
+                print(f"- {note}")
+            print("\n" + build_developer_release_checklist(report, rea_data)["formatted_text"])
+        else:
+            print("=== [1] 5-Tool 파이프라인 분석 결과 ===")
+            print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         report = analyze_file(target, min_str_len=args.min_str_len)
-        print("=== [1] 정적 분석 결과 (Decepticon Reversing Modules) ===")
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.dev_check:
+            risk_exp = explain_triage_risk(report)
+            print("=== [위험 점수 산정 근거 및 맥락] ===")
+            for note in risk_exp["context_notes"]:
+                print(f"- {note}")
+            print("\n" + build_developer_release_checklist(report)["formatted_text"])
+        else:
+            print("=== [1] 정적 분석 결과 (Decepticon Reversing Modules) ===")
+            print(json.dumps(report, ensure_ascii=False, indent=2))
 
     summary = ""
     if args.llm_url:
