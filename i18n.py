@@ -708,7 +708,4 @@ PACKS: dict[str, dict[str, str]] = {
 
 def tr(lang: str, key: str) -> str:
     pack = PACKS.get(lang) or PACKS["ko"]
-    text = pack.get(key) or PACKS["en"].get(key) or PACKS["ko"].get(key, key)
-    if lang == "ar" and any("\u0600" <= ch <= "\u06ff" for ch in text):
-        return f"\u200f{text}"
-    return text
+    return pack.get(key) or PACKS["en"].get(key) or PACKS["ko"].get(key, key)

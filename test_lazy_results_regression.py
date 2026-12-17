@@ -171,8 +171,8 @@ class LazyResultTests(unittest.TestCase):
 
         from i18n import tr
 
-        self.assertTrue(tr("ar", "nav_tools").startswith("\u200f"))
-        self.assertTrue(tr("ar", "llm_fail").startswith("\u200f"))
+        self.assertFalse(tr("ar", "nav_tools").startswith("\u200f"))
+        self.assertFalse(tr("ar", "llm_fail").startswith("\u200f"))
         self.assertEqual(app._t("st_web_opened").format(name="triage_preview.html"), "Opened web viewer: triage_preview.html")
 
 
