@@ -1,4 +1,4 @@
-# Static_Triage-GUI v0.2.0 — 5-Tool Security Inspection Suite
+# Static_Triage-GUI v0.3.0 — 5-Tool Security Inspection Suite
 
 [한국어 (Korean)](./README.ko.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 

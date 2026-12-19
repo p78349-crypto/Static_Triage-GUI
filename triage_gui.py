@@ -21,6 +21,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
+APP_VERSION = "0.3.0"
+
 from i18n import (
     SUPPORTED_LANGUAGES,
     button_help_text,
@@ -159,7 +161,7 @@ class TriageApp:
         self._fullscreen = False
         self._pre_fs_geom = "1000x710"
 
-        self.root.title(tr(self.lang, "title"))
+        self.root.title(f"{tr(self.lang, 'title')} v{APP_VERSION}")
         self.root.geometry("1000x710")
         self.root.minsize(880, 620)
 
@@ -1178,7 +1180,7 @@ class TriageApp:
 
     def _apply_language(self, lang_code: str, *, persist: bool = True) -> None:
         self.lang = lang_code
-        self.root.title(self._t("title"))
+        self.root.title(f"{self._t('title')} v{APP_VERSION}")
         self.lbl_header.configure(text=self._t("header_title"))
         for key, tkey in (
             ("tools", "nav_tools"),
