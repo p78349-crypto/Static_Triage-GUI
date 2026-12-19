@@ -5,6 +5,13 @@ Set-Location $root
 python -m PyInstaller --noconfirm --onefile --windowed `
     --name Static_Triage-GUI `
     --add-data "license_keys\issuer-public.pem;license_keys" `
+    --hidden-import stage_status `
+    --hidden-import locked_file_manager `
+    --hidden-import locked_file_manager.dialog `
+    --hidden-import locked_file_manager.bg_watcher `
+    --hidden-import locked_file_manager.vault `
+    --hidden-import locked_file_manager.ai_advisor `
+    --hidden-import locked_file_manager.ai_context `
     --exclude-module torch `
     --exclude-module torchaudio `
     --exclude-module torchvision `

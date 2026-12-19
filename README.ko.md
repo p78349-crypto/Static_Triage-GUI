@@ -1,4 +1,4 @@
-# Static_Triage-GUI v0.3.0 — 5-Tool Security Inspection Suite
+# Static_Triage-GUI v0.4.0 — 5-Tool Security Inspection Suite
 
 [English](./README.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 
@@ -19,6 +19,8 @@
 - Decepticon 정적 분석의 파일당 기본 제한은 **64 MiB**입니다. `설정 · AI`의 `Decepticon 64 MiB` 버튼에서 고성능 PC에 맞게 양의 정수를 직접 입력할 수 있으며, 설정은 저장됩니다. 제한을 높이면 많은 메모리를 사용하여 분석이 실패하거나 PC가 느려질 수 있습니다. 제한 초과 파일도 해시와 선택한 다른 도구는 계속 처리하며 미완료로 표시합니다. 해시는 청크 단위로 중지되지만 Decepticon 자체 처리는 내부 단계 사이에서 중지를 확인합니다. 폴더 점검과 PC 다운로드 점검에도 설정이 적용되며 PC 다운로드의 기존 2/15 MiB 형식별 제한은 별도로 유지됩니다. CLI는 기본 64 MiB를 사용합니다.
 - 폴더 점검에서 읽기 오류나 1,500개 파일 상한이 발생하면 미완료 사유를 표시하고 완전한 이력 기준으로 저장하거나 비교하지 않습니다. 폴더 감시 중 바쁜 동안 발견한 파일도 순차 검사하며, 개별 검사 오류 또는 사용자가 중지한 파일은 수동 재검사가 필요합니다. PC 점검은 중지를 지원하지 않으며 포트 조회 실패 시 오류를 표시합니다.
 - **로컬 LLM 자동 연동 및 언어 강제**: Ollama(`11434/v1`), `llama-server`, LM Studio 등 `/v1/models` 자동 감지, 시스템·사용자 프롬프트의 선택 언어 강제, CLI 고위험 종료 코드(`--fail-on-secret`, `--fail-on-risk`)를 지원합니다. 기본 OFF인 `전문가 ∞` 모드는 전문가 분석 시 폴더·LLM 입력 제한을 해제합니다.
+- **4단계 표준 상태 표시 & 검사 일시 기록**: 지원하지 않는 파일 형식(`⚪ 해당 없음`)과 실제 실행 실패(`🔴 검사 오류`)를 구분해 `✅ 검사 성공` · `⚪ 해당 없음` · `🟡 검사 생략` · `🔴 검사 오류` 4가지 배지로 표시하며, 모든 단일 파일 리포트에 검사 일시(`analyzed_at`)를 기록합니다.
+- **잠긴 파일 관리 & 비실행 보안 격리 금고**: Windows Restart Manager 점유 프로세스 진단, `Zone.Identifier` 출처 확인, 시스템 중요 경로 자동 차단, UUID 기반 비실행 `.vault` 보안 격리(`STVAULT1` 마스킹 · SHA-256 무결성 검증 복원 · 30일 만료 정리), `MoveFileExW` 재부팅 삭제 예약, 클라우드/레지스트리/서비스/예약작업 재생성 추적 및 백그라운드 경량 감시, 해시 전용 VirusTotal 조회, 난독화 명령줄·이력 델타 기반 로컬 AI 원인 요약, 1장 진단 리포트(`.txt`/`.json`) 내보내기를 지원하며 15개국어 실시간 전환이 가능합니다.
 
 ### 라이선스 정책 (모든 사용자 핵심 기능 무료 · 선택적 HTML 저장 라이선스)
 

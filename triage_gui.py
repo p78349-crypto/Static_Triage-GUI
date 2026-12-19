@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 from i18n import (
     SUPPORTED_LANGUAGES,
@@ -78,6 +78,10 @@ from local_triage import (
     toggle_trusted_hash,
     write_atomic_bytes,
     _hash_file_digests,
+)
+from stage_status import (
+    format_pipeline_display,
+    format_pipeline_status_line,
 )
 from theme import (
     FONT_BOLD,
@@ -228,6 +232,14 @@ class TriageApp:
         self._build_ui()
         self._apply_theme(self.theme_name, persist=False)
         self._apply_language(self.lang, persist=False)
+
+        from locked_file_manager.bg_watcher import ResurrectionBgWatcher
+
+        self._resurrection_watcher = ResurrectionBgWatcher(
+            self.root,
+            on_resurrected=self._on_resurrection_detected,
+        )
+        self._resurrection_watcher.start()
         if invalid_limit:
             _LOG.warning("Invalid saved Decepticon limit: %r", saved_limit)
             messagebox.showwarning(self._t("static_limit_title"), self._t("static_limit_invalid"))
@@ -244,7 +256,21 @@ class TriageApp:
     def _t(self, key: str) -> str:
         return tr(getattr(self, "lang", "ko"), key)
 
+    def _on_resurrection_detected(self, hits: list[dict[str, object]]) -> None:
+        paths = "\n".join(f"• {h.get('path')}" for h in hits[:5])
+        if messagebox.askyesno(
+            "재생성 파일 탐지 경고",
+            "감시 중이던 파일이 디스크에 다시 생성되었습니다:\n\n"
+            f"{paths}\n\n'잠긴 파일 관리' 창을 열어 확인·격리할까요?",
+            parent=self.root,
+        ):
+            self.file_var.set(str(hits[0].get("path") or ""))
+            self.open_locked_file_manager()
+
     def _on_close(self) -> None:
+        watcher = getattr(self, "_resurrection_watcher", None)
+        if watcher is not None:
+            watcher.stop()
         event = self._active_hash_comparison
         if event is None:
             self.root.destroy()
@@ -492,8 +518,19 @@ class TriageApp:
         self.btn_watch = RoundedButton(
             p_pc, "", self.toggle_folder_watch, width=96, height=28, parent_bg=t["card"]
         )
-        self.btn_watch.pack(side="left")
+        self.btn_watch.pack(side="left", padx=(0, 6))
         self._buttons_by_parent.append((self.btn_watch, "card"))
+
+        self.btn_locked_file = RoundedButton(
+            p_pc,
+            "",
+            self.open_locked_file_manager,
+            width=126,
+            height=28,
+            parent_bg=t["card"],
+        )
+        self.btn_locked_file.pack(side="left")
+        self._buttons_by_parent.append((self.btn_locked_file, "card"))
 
         self.watch_status_var = tk.StringVar(value="")
         self.lbl_watch_dir = tk.Label(
@@ -1192,6 +1229,7 @@ class TriageApp:
             self._nav_buttons[key].set_text(self._t(tkey))
         self.btn_folder.set_text(self._t("btn_folder"))
         self.btn_pc.set_text(self._t("btn_pc"))
+        self.btn_locked_file.set_text(self._t("btn_locked_file"))
         self.btn_watch.set_text(self._t("btn_watch_stop") if self._watch_active else self._t("btn_watch"))
         self.watch_status_var.set(
             self._t("watch_active").format(folder=self._watch_dir.name)
@@ -1226,6 +1264,13 @@ class TriageApp:
         self.btn_pc_base.set_text(self._t("btn_pc_base"))
         self.chk_gi.configure(text=self._t("chk_gitignore"))
         self.chk_src.configure(text=self._t("chk_source_only"))
+        lf_win = getattr(self, "_locked_file_win", None)
+        if lf_win is not None:
+            try:
+                if lf_win.winfo_exists():
+                    lf_win.apply_language(lang_code)
+            except tk.TclError:
+                pass
         self.btn_diff_json.set_text(self._t("btn_diff_json"))
         self.btn_hash.set_text(self._t("btn_hash"))
         self.btn_toggle_paths.set_text(
@@ -1584,6 +1629,29 @@ class TriageApp:
             return f"{guidance}\n\n{self._t('llm_summary_header')}\n{body}"
         return guidance
 
+    def open_locked_file_manager(self) -> None:
+        from locked_file_manager.dialog import open_locked_file_dialog
+        from locked_file_manager.safety import get_app_root
+
+        raw = str(
+            (self._last_report or {}).get("file") or self.file_var.get() or ""
+        ).strip()
+        initial = Path(raw) if raw else None
+        self._locked_file_win = open_locked_file_dialog(
+            self.root,
+            initial_file=initial,
+            colors=self.colors,
+            app_dir=get_app_root(),
+            btn_cls=RoundedButton,
+            font_ui=FONT_UI,
+            font_mono=FONT_MONO,
+            llm_url=self.llm_url_var.get().strip(),
+            llm_model=self.model_var.get().strip(),
+            lang=self.lang,
+            triage_report=self._last_report,
+            on_open_pc_audit=lambda: self._select_nav_tab("pc"),
+        )
+
     def _show_actions_menu(self) -> None:
         t = self.colors
         menu = tk.Menu(
@@ -1602,6 +1670,10 @@ class TriageApp:
         menu.add_command(label=self._t("act_copy_ioc"), command=self.copy_unified_iocs)
         menu.add_separator()
         menu.add_command(label=self._t("act_open_loc"), command=self.open_target_location)
+        menu.add_command(
+            label=self._t("btn_locked_file"),
+            command=self.open_locked_file_manager,
+        )
         menu.add_command(label=self._t("act_load_json"), command=self.load_saved_json_report)
 
         hist_menu = tk.Menu(
@@ -3483,7 +3555,15 @@ class TriageApp:
             else (t["danger"] if sev == "high" else (t["warn"] if sev in {"medium", "unknown"} else t["success"]))
         )
         self.meta_labels["risk"].configure(text=risk_summary, fg=risk_color)
-        self.meta_labels["sha256"].configure(text=report.get("sha256", "-"))
+        sha_val = report.get("sha256", "-")
+        analyzed_at = (
+            report.get("analyzed_at")
+            or (report.get("pipeline") or {}).get("analyzed_at")
+        )
+        if analyzed_at:
+            lbl_dt = "검사 일시" if self.lang == "ko" else "Analyzed"
+            sha_val = f"{sha_val}  |  {lbl_dt}: {analyzed_at}"
+        self.meta_labels["sha256"].configure(text=sha_val)
         return overall, trusted
 
     def _render_results(
@@ -3542,7 +3622,7 @@ class TriageApp:
         pipeline = report.get("pipeline", {})
         self._set_text(
             self.tool_result_texts["pipeline"],
-            json.dumps(pipeline, ensure_ascii=False, indent=2),
+            format_pipeline_display(pipeline, lang=self.lang),
         )
         self._set_lazy_generated(
             self.txt_json,
@@ -3550,21 +3630,13 @@ class TriageApp:
         )
 
         stages = pipeline.get("stages", [])
-        applicable_stages = [
-            stage
-            for stage in stages
-            if stage.get("status") != "not_applicable"
-        ]
-        successful = sum(
-            stage.get("status") == "ok" for stage in applicable_stages
-        )
         elapsed = pipeline.get("duration_seconds", 0.0)
-        msg_key = "pipeline_cancelled" if pipeline.get("cancelled") else "pipeline_complete"
         self.status_var.set(
-            self._t(msg_key).format(
-                completed=successful,
-                total=len(applicable_stages),
-                elapsed=elapsed,
+            format_pipeline_status_line(
+                stages,
+                elapsed,
+                cancelled=bool(pipeline.get("cancelled")),
+                lang=self.lang,
             )
         )
         self.tool_results_notebook.select(self.tool_result_frames["pipeline"])
@@ -3598,6 +3670,13 @@ class TriageApp:
         )
 
         lines: list[str] = []
+        analyzed_at = (
+            report.get("analyzed_at")
+            or (report.get("pipeline") or {}).get("analyzed_at")
+        )
+        if analyzed_at:
+            dt_lbl = "검사 일시" if self.lang == "ko" else "Analyzed at"
+            lines.append(f"{dt_lbl}: {analyzed_at}\n")
         lines.extend(
             [
                 self._t("sec_file_hash"),

@@ -46,6 +46,15 @@ from web_report_search import (
 )
 from batch_inspection import inspect_batch_script, redact_sensitive_values
 from source_inspection import inspect_python_source
+from stage_status import (
+    classify_stage_display_status,
+    count_stage_display_statuses,
+    format_pipeline_display,
+    format_pipeline_status_line,
+    format_stage_status_badge,
+    is_unsupported_extension,
+    is_unsupported_format_output,
+)
 
 try:
     import winreg
@@ -538,8 +547,16 @@ def _execute_extension_tool(
     if stderr:
         result["stderr"] = stderr
     if returncode != 0:
-        result["status"] = "error"
         result["returncode"] = returncode
+        if is_unsupported_format_output(name, stderr, stdout):
+            result["status"] = "not_applicable"
+            result["summary"] = (
+                "Not applicable: unsupported file format for this tool."
+            )
+            if stdout:
+                result["output"] = stdout
+            return result
+        result["status"] = "error"
         result["summary"] = stderr or f"Tool exited with code {returncode}."
         if stdout:
             result["output"] = stdout
@@ -1016,10 +1033,11 @@ def run_selected_pipeline(
 
     stages: list[dict[str, Any]] = []
     started = time.perf_counter()
+    analyzed_at = time.strftime("%Y-%m-%d %H:%M:%S")
     target_suffix = target.suffix.lower()
     skipped_for_format = (
         NON_PE_UNSUPPORTED_TOOLS
-        if target_suffix in NON_PE_EXTENSIONS
+        if is_unsupported_extension(target_suffix, NON_PE_EXTENSIONS)
         else set()
     )
     total_active = sum(name not in skipped_for_format for name in enabled_set)
@@ -1124,6 +1142,7 @@ def run_selected_pipeline(
 
     report: dict[str, Any] = {
         "file": str(target),
+        "analyzed_at": analyzed_at,
         "size_bytes": file_size,
         "mtime_ns": file_mtime_ns,
         "hash_algorithm": "SHA-256",
@@ -1213,6 +1232,7 @@ def run_selected_pipeline(
                 max_analysis_bytes=analysis_limit,
             )
             report["file"] = str(target)
+            report["analyzed_at"] = analyzed_at
             report["size_bytes"] = file_size
             report["mtime_ns"] = file_mtime_ns
             report["hash_algorithm"] = "SHA-256"
@@ -1236,11 +1256,11 @@ def run_selected_pipeline(
             })
 
         # 2) REA
-        if target_suffix in NON_PE_EXTENSIONS:
+        if is_unsupported_extension(target_suffix, NON_PE_EXTENSIONS):
             rea_data = {
                 "available": False,
                 "status": "not_applicable",
-                "reason": "Not applicable to script/model file formats.",
+                "reason": "Not applicable to this file format.",
             }
             stages.append({
                 "name": "rea",
@@ -1313,7 +1333,7 @@ def run_selected_pipeline(
         ext_enabled = [name for name in TOOL_NAMES if name in enabled_set]
         not_applicable_tools = (
             NON_PE_UNSUPPORTED_TOOLS
-            if target_suffix in NON_PE_EXTENSIONS
+            if is_unsupported_extension(target_suffix, NON_PE_EXTENSIONS)
             else set()
         )
         runnable_ext_enabled = [
@@ -1394,6 +1414,7 @@ def run_selected_pipeline(
 
     report["tools"] = tools
     report["pipeline"] = {
+        "analyzed_at": analyzed_at,
         "order": [stage["name"] for stage in stages],
         "enabled": enabled_set,
         "analysis_mode": analysis_mode,
@@ -2074,10 +2095,12 @@ def format_extension_tool_display(
 ) -> str:
     """Format an extension tool tab with a human-readable summary above raw JSON."""
     is_ko = lang == "ko"
+    raw_status = str(tool_result.get("status", "unknown"))
+    badge = format_stage_status_badge(raw_status, lang=lang)
     if is_ko:
         lines = [
             f"=== {name.upper()} 요약 ===",
-            f"상태: {tool_result.get('status', 'unknown')} | 소요: {tool_result.get('duration_seconds', 0.0)}초",
+            f"상태: {badge} ({raw_status}) | 소요: {tool_result.get('duration_seconds', 0.0)}초",
         ]
         if tool_result.get("version"):
             lines.append(f"버전: {tool_result['version']}")
@@ -2088,7 +2111,7 @@ def format_extension_tool_display(
     else:
         lines = [
             f"=== {name.upper()} Summary ===",
-            f"Status: {tool_result.get('status', 'unknown')} | Duration: {tool_result.get('duration_seconds', 0.0)}s",
+            f"Status: {badge} ({raw_status}) | Duration: {tool_result.get('duration_seconds', 0.0)}s",
         ]
         if tool_result.get("version"):
             lines.append(f"Version: {tool_result['version']}")
@@ -2519,7 +2542,9 @@ def build_actionable_guidance(
             f"• [해당 없음] {', '.join(not_applicable)}: "
             "파일 형식상 적용 대상이 아닙니다."
         )
-    non_pe_file = Path(target_path).suffix.lower() in NON_PE_EXTENSIONS
+    non_pe_file = is_unsupported_extension(
+        Path(target_path).suffix.lower(), NON_PE_EXTENSIONS
+    )
     if non_pe_file:
         reasons.append(
             "• [해당 없음] ASLR / DEP / CFG는 PE 실행 파일이 아니므로 검사 대상이 아닙니다."
@@ -2849,7 +2874,9 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
             f"• [Not applicable] {', '.join(not_applicable)}: "
             "these checks do not apply to this file format."
         )
-    if Path(target_path).suffix.lower() in NON_PE_EXTENSIONS:
+    if is_unsupported_extension(
+        Path(target_path).suffix.lower(), NON_PE_EXTENSIONS
+    ):
         reasons.append(
             "• [Not applicable] ASLR / DEP / CFG checks require "
             "a PE executable."
@@ -3048,7 +3075,9 @@ def record_recent_history(
     target = path or RECENT_HISTORY_PATH
     overall = compute_overall_triage_summary(report) if "items" not in report and report.get("kind") != "local_pc_audit" else {}
     entry = {
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": str(
+            report.get("analyzed_at") or time.strftime("%Y-%m-%d %H:%M:%S")
+        ),
         "file": report.get("file") or report.get("root") or report.get("kind") or "",
         "hash_algorithm": (
             "SHA-256 + SHA-512"
@@ -4230,6 +4259,8 @@ def render_markdown_report(
         lines.append(
             f"- **Hash Algorithms**: {' + '.join(report.get('hash_algorithms', ['SHA-256']))}"
         )
+        if report.get("analyzed_at"):
+            lines.append(f"- **Analyzed at**: {report['analyzed_at']}")
         lines.append(f"- **SHA-256**: `{report.get('sha256')}`")
         if report.get("sha512"):
             lines.append(f"- **SHA-512**: `{report.get('sha512')}`")
@@ -4315,6 +4346,11 @@ def render_markdown_report(
     pipeline = report.get("pipeline")
     if pipeline:
         lines.append("\n## Analysis Pipeline Progress\n")
+        if pipeline.get("analyzed_at") or report.get("analyzed_at"):
+            lines.append(
+                f"- **Analyzed at**: "
+                f"{pipeline.get('analyzed_at') or report.get('analyzed_at')}"
+            )
         lines.append(
             f"- **Analysis status**: "
             f"{compute_overall_triage_summary(report)['analysis_status_label']}"
@@ -4323,8 +4359,10 @@ def render_markdown_report(
         lines.append("| Order | Tool | Status | Duration (seconds) |")
         lines.append("|---:|---|---|---:|")
         for index, stage in enumerate(pipeline.get("stages", []), start=1):
+            st = str(stage.get("status", ""))
+            badge = format_stage_status_badge(st, lang=lang)
             lines.append(
-                f"| {index} | {stage.get('name', '')} | {stage.get('status', '')} "
+                f"| {index} | {stage.get('name', '')} | {st} ({badge}) "
                 f"| {stage.get('duration_seconds', 0)} |"
             )
     return "\n".join(lines) + "\n"
@@ -4445,14 +4483,16 @@ def _render_pipeline_html_table(report: dict[str, Any], *, lang: str = "ko") -> 
     rows: list[str] = []
     for index, stage in enumerate(pipeline.get("stages", []), start=1):
         st = str(stage.get("status", "unknown"))
+        cat = classify_stage_display_status(st)
         badge_cls = (
-            "badge-ok" if st == "ok"
-            else ("badge-skip" if st in {"skipped", "not_applicable"}
-                  else ("badge-warn" if st in {"not_configured", "cancelled"} else "badge-err"))
+            "badge-ok" if cat == "ok"
+            else ("badge-skip" if cat == "not_applicable"
+                  else ("badge-warn" if cat == "skipped" else "badge-err"))
         )
+        badge_text = format_stage_status_badge(st, lang=lang)
         rows.append(
             f"<tr><td>{index}</td><td><b>{esc(str(stage.get('name', '')).upper())}</b></td>"
-            f"<td><span class='badge {badge_cls}'>{esc(st)}</span></td>"
+            f"<td><span class='badge {badge_cls}'>{esc(badge_text)}</span></td>"
             f"<td>{stage.get('duration_seconds', 0.0)}s</td>"
             f"<td>{esc(str(stage.get('summary', '')))}</td></tr>"
         )
@@ -4570,7 +4610,10 @@ def render_html_report(
                 "not_inspected": "Not Inspected",
             }
             status_txt = status_en.get(overall.get("analysis_status", "not_inspected"), "Not Inspected")
+        analyzed_txt = report.get("analyzed_at") or (report.get("pipeline") or {}).get("analyzed_at") or "-"
+        analyzed_lbl = f"검사 일시: {analyzed_txt}" if is_ko else f"Analyzed: {analyzed_txt}"
         meta = (
+            f"{analyzed_lbl} | "
             f"SHA-256: {report.get('sha256', '-')} | "
             f"SHA-512: {report.get('sha512', '-')} | "
             f"Size: {report.get('size_bytes', 0)} bytes | "

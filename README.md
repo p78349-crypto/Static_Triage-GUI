@@ -1,4 +1,4 @@
-# Static_Triage-GUI v0.3.0 — 5-Tool Security Inspection Suite
+# Static_Triage-GUI v0.4.0 — 5-Tool Security Inspection Suite
 
 [한국어 (Korean)](./README.ko.md) · **Powered by 5 Open-Source Tools: [Decepticon](https://github.com/BitterSecurity/Decepticon) + [REA](https://github.com/morluto/rea) + [CAPA](https://github.com/mandiant/capa) + [FLOSS](https://github.com/mandiant/flare-floss) + [YARA](https://github.com/VirusTotal/yara)**
 
@@ -20,6 +20,8 @@ Requires **zero third-party Python packages** or Docker, works offline on low-sp
 - Decepticon's default per-file limit is **64 MiB**. In `Settings · AI`, use the `Decepticon 64 MiB` button to enter a positive MiB limit for a higher-performance PC; the setting is saved. Higher limits can consume substantial memory, slow the PC, or cause analysis to fail. Files over the limit are still hashed and processed by other selected tools, with the analysis marked incomplete. Hashing can be stopped between chunks; Decepticon checks for cancellation between internal stages. The setting also applies to Folder Audit and PC downloads, whose existing per-type 2/15 MiB limits still apply. The CLI uses the default 64 MiB limit.
 - Folder Audit reports read errors and the 1,500-file limit as incomplete and does not use incomplete audits as comparison baselines. Folder Watch processes files found while busy in sequence; failed or user-cancelled files need a manual recheck. PC checks cannot be stopped and report port collection failures explicitly.
 - **Local LLM Auto-Detection & Language Control**: Auto-discovers installed models via `/v1/models` (Ollama `11434/v1`, `llama-server`, LM Studio), enforces the selected UI language in system and user prompts, and supports CLI exit codes (`--fail-on-secret`, `--fail-on-risk`). The optional `Expert ∞` mode is off by default and removes folder/LLM input limits for expert analysis.
+- **4-State Status Classification & Timestamped Reports**: Separates unsupported file formats (`⚪ N/A`) from real execution failures (`🔴 Error`) across `✅ Passed`, `⚪ N/A`, `🟡 Skipped`, and `🔴 Error`, and records `analyzed_at` timestamps across GUI, JSON, Markdown, and HTML reports.
+- **Locked File Manager & Non-Executable Quarantine Vault**: Diagnoses file locks via Windows Restart Manager, inspects `Zone.Identifier` origin, blocks protected OS/app paths, isolates files into UUID-named non-executable `.vault` containers (`STVAULT1` masking, SHA-256 verified restore, 30-day expiry cleanup), schedules reboot deletion (`MoveFileExW`), traces persistence/cloud-sync resurrection clues with lightweight background watching, supports hash-only VirusTotal lookup, deobfuscated AI summaries, 1-page `.txt`/`.json` report export, and live 15-language switching.
 
 ### Licensing (Free for All Users · Optional HTML Export License)
 
