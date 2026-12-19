@@ -1517,8 +1517,14 @@ def summarize_tool_for_llm(name: str, tool_result: dict[str, Any]) -> dict[str, 
     return summary
 
 
-def build_llm_triage_payload(report: dict[str, Any]) -> dict[str, Any]:
+def build_llm_triage_payload(
+    report: dict[str, Any],
+    *,
+    unlimited: bool = False,
+) -> dict[str, Any]:
     """Build a bounded report payload so CAPA/FLOSS raw JSON never crowds out other tools."""
+    if unlimited:
+        return dict(report)
     compact = dict(report)
     tools = report.get("tools")
     if isinstance(tools, dict):
@@ -3363,7 +3369,7 @@ def _is_gitignored(rel_posix: str, patterns: list[str]) -> bool:
 
 def audit_directory(
     root_dir: Path,
-    max_files: int = 1500,
+    max_files: int | None = 1500,
     *,
     respect_gitignore: bool = False,
     source_only: bool = False,
@@ -3398,7 +3404,7 @@ def audit_directory(
         if source_only and ext in BINARY_EXTENSIONS:
             skipped_runtime += 1
             continue
-        if len(rows) >= max_files:
+        if max_files is not None and len(rows) >= max_files:
             truncated = True
             break
 
@@ -4752,11 +4758,67 @@ def export_html_bundle(
     return written
 
 
+LLM_OUTPUT_LANGUAGE_INSTRUCTIONS = {
+    "ko": "중요: 전체 응답을 반드시 한국어로만 작성하세요. "
+    "다른 언어를 사용하지 마세요.",
+    "en": "CRITICAL: You MUST write the entire response strictly in English. "
+    "Do not use Korean or any other language.",
+    "ja": "重要: 回答全体を必ず日本語だけで書いてください。他の言語は使わないでください。",
+    "zh-CN": "重要：整个回复必须只使用简体中文。不要使用其他语言。",
+    "zh-TW": "重要：整份回覆必須只使用繁體中文。請勿使用其他語言。",
+    "es": "CRÍTICO: debes escribir toda la respuesta estrictamente en español. "
+    "No uses otro idioma.",
+    "fr": "CRITIQUE : écrivez toute la réponse strictement en français. "
+    "N'utilisez aucune autre langue.",
+    "de": "KRITISCH: Schreiben Sie die gesamte Antwort ausschließlich auf Deutsch. "
+    "Verwenden Sie keine andere Sprache.",
+    "ru": "КРИТИЧЕСКИ ВАЖНО: весь ответ должен быть написан только на русском языке. "
+    "Не используйте другие языки.",
+    "ar": "مهم جدًا: يجب كتابة الرد بالكامل باللغة العربية فقط، دون استخدام أي لغة أخرى.",
+    "hi": "महत्वपूर्ण: पूरा उत्तर केवल हिंदी में लिखें। किसी अन्य भाषा का उपयोग न करें।",
+    "pt": "CRÍTICO: escreva toda a resposta estritamente em português. "
+    "Não use nenhum outro idioma.",
+    "id": "PENTING: tulis seluruh respons hanya dalam bahasa Indonesia. "
+    "Jangan gunakan bahasa lain.",
+    "vi": "QUAN TRỌNG: toàn bộ câu trả lời phải viết hoàn toàn bằng tiếng Việt. "
+    "Không sử dụng ngôn ngữ khác.",
+    "it": "IMPORTANTE: scrivi l'intera risposta rigorosamente in italiano. "
+    "Non usare altre lingue.",
+}
+
+
+def _llm_output_language_instruction(lang: str) -> str:
+    return LLM_OUTPUT_LANGUAGE_INSTRUCTIONS.get(
+        lang,
+        LLM_OUTPUT_LANGUAGE_INSTRUCTIONS["ko"],
+    )
+
+
+def _llm_messages(
+    system_prompt: str,
+    user_prompt: str,
+    lang: str,
+) -> list[dict[str, str]]:
+    language_instruction = _llm_output_language_instruction(lang)
+    return [
+        {
+            "role": "system",
+            "content": f"{system_prompt}\n\n{language_instruction}",
+        },
+        {
+            "role": "user",
+            "content": f"{user_prompt}\n\n{language_instruction}",
+        },
+    ]
+
+
 def query_folder_audit_llm(
     audit: dict[str, Any],
     base_url: str,
     model: str,
     timeout: int = 120,
+    lang: str = "ko",
+    unlimited: bool = False,
 ) -> str:
     endpoint = base_url.rstrip("/") + "/chat/completions"
     app_flagged = [
@@ -4780,25 +4842,27 @@ def query_folder_audit_llm(
         "app_flagged_count": audit.get("app_flagged_count"),
         "runtime_scanned_count": audit.get("runtime_scanned_count"),
         "runtime_flagged_count": runtime_flagged_cnt,
-        "top_app_flagged_items": app_flagged[:45],
+        "top_app_flagged_items": (
+            app_flagged if unlimited else app_flagged[:45]
+        ),
     }
     system_prompt = (
         "당신은 소프트웨어 배포 전 보안 검수 전문가입니다. "
-        "배포 예정 폴더의 일괄 정적 점검 결과를 보고, 외부 배포 전에 반드시 확인·수정·제거해야 할 사항을 "
+        "배포 예정 폴더의 일괄 정적 점검 결과를 보고, "
+        "외부 배포 전에 반드시 확인·수정·제거해야 할 사항을 "
         "1) 최우선 조치 TOP 5 (시크릿/캐시 잔여물, 평문 핵심 .py, .pyd 보안 키워드 노출 등), "
         "2) 백신 오탐 가능 항목(.vbs, Cython .pyd 기본 임포트 등), "
-        "3) 배포 준비도 종합 판정 순으로 한국어로 간결하게 정리하세요."
+        "3) 배포 준비도 종합 판정 순으로 간결하게 정리하세요."
     )
     body = {
         "model": model,
         "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": f"다음 배포 폴더 일괄 점검 결과를 분석해 주세요:\n\n```json\n{json.dumps(compact, ensure_ascii=False, indent=2)}\n```",
-            },
-        ],
+        "messages": _llm_messages(
+            system_prompt,
+            "다음 배포 폴더 일괄 점검 결과를 분석해 주세요:\n\n"
+            f"```json\n{json.dumps(compact, ensure_ascii=False, indent=2)}\n```",
+            lang,
+        ),
     }
     req = urllib.request.Request(
         endpoint,
@@ -4821,30 +4885,32 @@ def query_local_llm(
     base_url: str,
     model: str,
     timeout: int = 120,
+    lang: str = "ko",
+    unlimited: bool = False,
 ) -> str:
     endpoint = base_url.rstrip("/") + "/chat/completions"
     system_prompt = (
         "당신은 방어·포렌식 전용 정적 파일 트리아지 분석가입니다. "
         "Decepticon 정적 메타데이터(해시, 헤더, 엔트로피/패커, 위험 API, 문자열)와 "
         "REA 보안 완화/서명 정보, CAPA 탐지 행위, FLOSS 난독화 문자열, YARA 룰 매칭 요약을 종합해 "
-        "1) 파일 성격 요약, 2) 의심 지표(IOC · 행위 · 룰 매칭), 3) 오탐 가능성 여부, 4) 권장 후속 조치(격리/추가 확인)를 "
-        "한국어로 간결하고 객관적으로 정리하세요."
+        "1) 파일 성격 요약, 2) 의심 지표(IOC · 행위 · 룰 매칭), "
+        "3) 오탐 가능성 여부, "
+        "4) 권장 후속 조치(격리/추가 확인)를 간결하고 객관적으로 정리하세요."
     )
-    compact_report = build_llm_triage_payload(report)
+    compact_report = build_llm_triage_payload(report, unlimited=unlimited)
     user_payload = json.dumps(compact_report, ensure_ascii=False, indent=2)
-    if len(user_payload) > 24000:
+    if not unlimited and len(user_payload) > 24000:
         user_payload = user_payload[:24000] + "\n... (truncated)"
 
     body = {
         "model": model,
         "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": f"다음 정적 분석 결과를 방어 관점에서 평가해 주세요:\n\n```json\n{user_payload}\n```",
-            },
-        ],
+        "messages": _llm_messages(
+            system_prompt,
+            "다음 정적 분석 결과를 방어 관점에서 평가해 주세요:\n\n"
+            f"```json\n{user_payload}\n```",
+            lang,
+        ),
     }
     req = urllib.request.Request(
         endpoint,
@@ -5084,6 +5150,8 @@ def query_pc_audit_llm(
     base_url: str,
     model: str,
     timeout: int = 120,
+    lang: str = "ko",
+    unlimited: bool = False,
 ) -> str:
     endpoint = base_url.rstrip("/") + "/chat/completions"
     system_prompt = (
@@ -5092,18 +5160,17 @@ def query_pc_audit_llm(
         "1) 외부로 열린 포트(0.0.0.0/::) 중 주의할 항목, "
         "2) 시작프로그램 중 출처 확인이 필요한 항목, "
         "3) Downloads 최근 실행/스크립트 파일 중 주의 항목, "
-        "4) 전반적인 PC 보안 상태 요약을 한국어로 간결하게 정리하세요."
+        "4) 전반적인 PC 보안 상태 요약을 간결하게 정리하세요."
     )
     body = {
         "model": model,
         "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": f"다음 내 PC 빠른 점검 결과를 평가해 주세요:\n\n```json\n{json.dumps(pc_audit, ensure_ascii=False, indent=2)}\n```",
-            },
-        ],
+        "messages": _llm_messages(
+            system_prompt,
+            "다음 내 PC 빠른 점검 결과를 평가해 주세요:\n\n"
+            f"```json\n{json.dumps(pc_audit, ensure_ascii=False, indent=2)}\n```",
+            lang,
+        ),
     }
     req = urllib.request.Request(
         endpoint,
@@ -5208,6 +5275,17 @@ def main() -> int:
         help="로컬 LLM 모델명 (기본: qwen3:8b)",
     )
     parser.add_argument(
+        "--lang",
+        default=os.environ.get("DECEPTICON_LOCAL_LLM_LANG", "ko"),
+        choices=tuple(LLM_OUTPUT_LANGUAGE_INSTRUCTIONS),
+        help="로컬 LLM 요약 출력 언어 (기본: ko)",
+    )
+    parser.add_argument(
+        "--unlimited",
+        action="store_true",
+        help="폴더 파일 수와 LLM 입력 축소 제한을 해제",
+    )
+    parser.add_argument(
         "--min-str-len",
         type=int,
         default=5,
@@ -5271,12 +5349,19 @@ def main() -> int:
             target,
             respect_gitignore=args.respect_gitignore,
             source_only=args.source_only,
+            max_files=None if args.unlimited else 1500,
         )
         print("=== [1] 폴더 일괄 점검 결과 ===")
         print(json.dumps(report, ensure_ascii=False, indent=2))
         summary = ""
         if args.llm_url:
-            summary = query_folder_audit_llm(report, base_url=args.llm_url, model=args.model)
+            summary = query_folder_audit_llm(
+                report,
+                base_url=args.llm_url,
+                model=args.model,
+                lang=args.lang,
+                unlimited=args.unlimited,
+            )
             print(f"\n=== [2] 로컬 LLM 총평 ({args.model}) ===\n{summary}")
         if args.out:
             out_path = Path(args.out).expanduser().resolve()
@@ -5344,7 +5429,13 @@ def main() -> int:
     summary = ""
     if args.llm_url:
         print(f"\n=== [2] 로컬 LLM 트리아지 요약 ({args.model} @ {args.llm_url}) ===")
-        summary = query_local_llm(report, base_url=args.llm_url, model=args.model)
+        summary = query_local_llm(
+            report,
+            base_url=args.llm_url,
+            model=args.model,
+            lang=args.lang,
+            unlimited=args.unlimited,
+        )
         print(summary)
 
     if args.out:

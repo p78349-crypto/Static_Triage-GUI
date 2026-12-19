@@ -846,6 +846,7 @@ class ReviewRegressionTests(unittest.TestCase):
             variable.get.return_value = ""
         for name in ("yara_rules_path_var", "tool_search_root_var", "llm_url_var", "model_var"):
             getattr(app, name).get.return_value = ""
+        app.llm_unlimited_var.get.return_value = True
         app.tool_enabled_vars = {}
         app.tool_repo_dirs = {}
         settings = TriageApp._tool_settings(app)
@@ -853,6 +854,7 @@ class ReviewRegressionTests(unittest.TestCase):
             with patch("theme.SETTINGS_PATH", Path(temp_dir) / "settings.json"):
                 save_settings("다크", "ko", settings)
                 self.assertEqual(load_settings()["decepticon_limit_mib"], 256)
+                self.assertTrue(load_settings()["llm_unlimited"])
 
     def test_pc_downloads_respect_custom_limit(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

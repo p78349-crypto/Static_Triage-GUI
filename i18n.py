@@ -20,6 +20,283 @@ SUPPORTED_LANGUAGES: list[tuple[str, str]] = [
     ("it", "Italiano"),
 ]
 
+THEME_LABELS: dict[str, dict[str, str]] = {
+    "ko": {
+        "다크": "다크",
+        "노드 오로라": "노드 오로라",
+        "웜 차콜": "웜 차콜",
+        "세피아": "세피아",
+        "라이트": "라이트",
+    },
+    "en": {
+        "다크": "Dark",
+        "노드 오로라": "Nord Aurora",
+        "웜 차콜": "Warm Charcoal",
+        "세피아": "Sepia",
+        "라이트": "Light",
+    },
+    "ja": {
+        "다크": "ダーク",
+        "노드 오로라": "オーロラ",
+        "웜 차콜": "ウォームチャコール",
+        "세피아": "セピア",
+        "라이트": "ライト",
+    },
+    "zh-CN": {
+        "다크": "深色",
+        "노드 오로라": "极光",
+        "웜 차콜": "暖炭色",
+        "세피아": "棕褐色",
+        "라이트": "浅色",
+    },
+    "zh-TW": {
+        "다크": "深色",
+        "노드 오로라": "極光",
+        "웜 차콜": "暖炭色",
+        "세피아": "棕褐色",
+        "라이트": "淺色",
+    },
+    "es": {
+        "다크": "Oscuro",
+        "노드 오로라": "Aurora nórdica",
+        "웜 차콜": "Carbón cálido",
+        "세피아": "Sepia",
+        "라이트": "Claro",
+    },
+    "fr": {
+        "다크": "Sombre",
+        "노드 오로라": "Aurore nordique",
+        "웜 차콜": "Charbon chaud",
+        "세피아": "Sépia",
+        "라이트": "Clair",
+    },
+    "de": {
+        "다크": "Dunkel",
+        "노드 오로라": "Nordaurora",
+        "웜 차콜": "Warme Kohle",
+        "세피아": "Sepia",
+        "라이트": "Hell",
+    },
+    "ru": {
+        "다크": "Тёмная",
+        "노드 오로라": "Северное сияние",
+        "웜 차콜": "Тёплый уголь",
+        "세피아": "Сепия",
+        "라이트": "Светлая",
+    },
+    "ar": {
+        "다크": "داكن",
+        "노드 오로라": "شفق قطبي",
+        "웜 차콜": "فحم دافئ",
+        "세피아": "بني داكن",
+        "라이트": "فاتح",
+    },
+    "hi": {
+        "다크": "गहरा",
+        "노드 오로라": "नॉर्ड ऑरोरा",
+        "웜 차콜": "गर्म चारकोल",
+        "세피아": "सेपिया",
+        "라이트": "हल्का",
+    },
+    "pt": {
+        "다크": "Escuro",
+        "노드 오로라": "Aurora nórdica",
+        "웜 차콜": "Carvão quente",
+        "세피아": "Sépia",
+        "라이트": "Claro",
+    },
+    "id": {
+        "다크": "Gelap",
+        "노드 오로라": "Aurora Nordik",
+        "웜 차콜": "Arang Hangat",
+        "세피아": "Sepia",
+        "라이트": "Terang",
+    },
+    "vi": {
+        "다크": "Tối",
+        "노드 오로라": "Cực quang",
+        "웜 차콜": "Than ấm",
+        "세피아": "Nâu đỏ",
+        "라이트": "Sáng",
+    },
+    "it": {
+        "다크": "Scuro",
+        "노드 오로라": "Aurora nordica",
+        "웜 차콜": "Carbone caldo",
+        "세피아": "Seppia",
+        "라이트": "Chiaro",
+    },
+}
+
+EXPERT_UNLIMITED_LABELS = {
+    "ko": "전문가 ∞",
+    "en": "Expert ∞",
+    "ja": "専門 ∞",
+    "zh-CN": "专家 ∞",
+    "zh-TW": "專家 ∞",
+    "es": "Experto ∞",
+    "fr": "Expert ∞",
+    "de": "Experte ∞",
+    "ru": "Эксперт ∞",
+    "ar": "خبير ∞",
+    "hi": "विशेषज्ञ ∞",
+    "pt": "Especialista ∞",
+    "id": "Ahli ∞",
+    "vi": "Chuyên gia ∞",
+    "it": "Esperto ∞",
+}
+
+BUTTON_HELP_TEMPLATES = {
+    "ko": {
+        "default": "버튼 위에 마우스를 올리거나 클릭하면 기능 설명이 표시됩니다.",
+        "nav": "[{button}] 작업 화면을 엽니다.",
+        "run": "[{button}] 작업을 현재 설정으로 실행합니다.",
+        "menu": "[{button}] 관련 선택 메뉴를 엽니다.",
+        "action": "[{button}] 기능을 실행합니다.",
+        "toggle": "[{button}] 옵션을 켜거나 끕니다.",
+        "expert": "전문가 진단을 켜면 폴더와 LLM 입력 축소 제한을 해제합니다. "
+        "메모리와 모델 컨텍스트 사용량이 크게 증가할 수 있습니다.",
+    },
+    "en": {
+        "default": "Hover over or click a button to show its description.",
+        "nav": "Open the [{button}] workspace.",
+        "run": "Run [{button}] with the current settings.",
+        "menu": "Open the [{button}] menu.",
+        "action": "Run the [{button}] function.",
+        "toggle": "Enable or disable [{button}].",
+        "expert": "Expert diagnosis removes folder and LLM input limits. "
+        "It may use much more memory and model context.",
+    },
+    "ja": {
+        "default": "ボタンにカーソルを合わせるかクリックすると説明を表示します。",
+        "nav": "［{button}］作業画面を開きます。",
+        "run": "現在の設定で［{button}］を実行します。",
+        "menu": "［{button}］メニューを開きます。",
+        "action": "［{button}］機能を実行します。",
+        "toggle": "［{button}］をオンまたはオフにします。",
+        "expert": "専門診断ではフォルダーとLLM入力の制限を解除します。"
+        "メモリとモデルコンテキストの使用量が増える場合があります。",
+    },
+    "zh-CN": {
+        "default": "将鼠标移到或点击按钮即可显示功能说明。",
+        "nav": "打开［{button}］工作区。",
+        "run": "使用当前设置运行［{button}］。",
+        "menu": "打开［{button}］菜单。",
+        "action": "执行［{button}］功能。",
+        "toggle": "启用或关闭［{button}］。",
+        "expert": "专家诊断会解除文件夹和 LLM 输入限制，可能大幅增加内存和模型上下文用量。",
+    },
+    "zh-TW": {
+        "default": "將滑鼠移到或點擊按鈕即可顯示功能說明。",
+        "nav": "開啟［{button}］工作區。",
+        "run": "使用目前設定執行［{button}］。",
+        "menu": "開啟［{button}］選單。",
+        "action": "執行［{button}］功能。",
+        "toggle": "啟用或關閉［{button}］。",
+        "expert": "專家診斷會解除資料夾與 LLM 輸入限制，可能大幅增加記憶體和模型內容用量。",
+    },
+    "es": {
+        "default": "Pase el ratón o pulse un botón para ver su descripción.",
+        "nav": "Abrir el espacio de trabajo [{button}].",
+        "run": "Ejecutar [{button}] con la configuración actual.",
+        "menu": "Abrir el menú [{button}].",
+        "action": "Ejecutar la función [{button}].",
+        "toggle": "Activar o desactivar [{button}].",
+        "expert": "El diagnóstico experto elimina límites de carpeta y entrada LLM. "
+        "Puede consumir mucha más memoria y contexto.",
+    },
+    "fr": {
+        "default": "Survolez ou cliquez sur un bouton pour voir sa description.",
+        "nav": "Ouvrir l'espace [{button}].",
+        "run": "Exécuter [{button}] avec les réglages actuels.",
+        "menu": "Ouvrir le menu [{button}].",
+        "action": "Exécuter la fonction [{button}].",
+        "toggle": "Activer ou désactiver [{button}].",
+        "expert": "Le diagnostic expert supprime les limites des dossiers et de l'entrée LLM. "
+        "Il peut augmenter fortement l'usage mémoire et contexte.",
+    },
+    "de": {
+        "default": "Zeigen oder klicken Sie auf eine Schaltfläche, um ihre Beschreibung zu sehen.",
+        "nav": "Arbeitsbereich [{button}] öffnen.",
+        "run": "[{button}] mit den aktuellen Einstellungen ausführen.",
+        "menu": "Menü [{button}] öffnen.",
+        "action": "Funktion [{button}] ausführen.",
+        "toggle": "[{button}] aktivieren oder deaktivieren.",
+        "expert": "Die Expertendiagnose entfernt Ordner- und LLM-Eingabegrenzen. "
+        "Speicher- und Kontextbedarf können stark steigen.",
+    },
+    "ru": {
+        "default": "Наведите курсор или нажмите кнопку, чтобы увидеть описание.",
+        "nav": "Открыть рабочую область [{button}].",
+        "run": "Выполнить [{button}] с текущими настройками.",
+        "menu": "Открыть меню [{button}].",
+        "action": "Выполнить функцию [{button}].",
+        "toggle": "Включить или выключить [{button}].",
+        "expert": "Экспертная диагностика снимает ограничения папок и входа LLM. "
+        "Память и контекст модели могут использоваться значительно больше.",
+    },
+    "ar": {
+        "default": "مرّر المؤشر أو انقر على زر لعرض وصفه.",
+        "nav": "افتح مساحة العمل [{button}].",
+        "run": "شغّل [{button}] بالإعدادات الحالية.",
+        "menu": "افتح قائمة [{button}].",
+        "action": "شغّل وظيفة [{button}].",
+        "toggle": "فعّل أو عطّل [{button}].",
+        "expert": "يلغي التشخيص الخبير حدود المجلد ومدخل LLM، "
+        "وقد يزيد استخدام الذاكرة والسياق كثيراً.",
+    },
+    "hi": {
+        "default": "बटन पर जाएँ या क्लिक करके उसका विवरण देखें।",
+        "nav": "[{button}] कार्यक्षेत्र खोलें।",
+        "run": "वर्तमान सेटिंग से [{button}] चलाएँ।",
+        "menu": "[{button}] मेनू खोलें।",
+        "action": "[{button}] कार्य चलाएँ।",
+        "toggle": "[{button}] चालू या बंद करें।",
+        "expert": "विशेषज्ञ जाँच फ़ोल्डर और LLM इनपुट सीमाएँ हटाती है। "
+        "इससे मेमोरी और मॉडल संदर्भ का उपयोग बहुत बढ़ सकता है।",
+    },
+    "pt": {
+        "default": "Passe o mouse ou clique em um botão para ver sua descrição.",
+        "nav": "Abrir a área de trabalho [{button}].",
+        "run": "Executar [{button}] com as configurações atuais.",
+        "menu": "Abrir o menu [{button}].",
+        "action": "Executar a função [{button}].",
+        "toggle": "Ativar ou desativar [{button}].",
+        "expert": "O diagnóstico avançado remove limites da pasta e da entrada LLM. "
+        "Pode aumentar muito o uso de memória e contexto.",
+    },
+    "id": {
+        "default": "Arahkan kursor atau klik tombol untuk melihat penjelasannya.",
+        "nav": "Buka area kerja [{button}].",
+        "run": "Jalankan [{button}] dengan pengaturan saat ini.",
+        "menu": "Buka menu [{button}].",
+        "action": "Jalankan fungsi [{button}].",
+        "toggle": "Aktifkan atau nonaktifkan [{button}].",
+        "expert": "Diagnosis ahli menghapus batas folder dan input LLM. "
+        "Penggunaan memori dan konteks model bisa meningkat drastis.",
+    },
+    "vi": {
+        "default": "Di chuột hoặc nhấp nút để xem mô tả chức năng.",
+        "nav": "Mở không gian làm việc [{button}].",
+        "run": "Chạy [{button}] với cài đặt hiện tại.",
+        "menu": "Mở menu [{button}].",
+        "action": "Chạy chức năng [{button}].",
+        "toggle": "Bật hoặc tắt [{button}].",
+        "expert": "Chẩn đoán chuyên gia bỏ giới hạn thư mục và đầu vào LLM. "
+        "Có thể dùng nhiều bộ nhớ và ngữ cảnh mô hình hơn.",
+    },
+    "it": {
+        "default": "Passa il mouse o fai clic su un pulsante per vedere la descrizione.",
+        "nav": "Apri l'area di lavoro [{button}].",
+        "run": "Esegui [{button}] con le impostazioni correnti.",
+        "menu": "Apri il menu [{button}].",
+        "action": "Esegui la funzione [{button}].",
+        "toggle": "Attiva o disattiva [{button}].",
+        "expert": "La diagnosi esperta rimuove i limiti su cartelle e input LLM. "
+        "Può aumentare molto memoria e contesto del modello.",
+    },
+}
+
 PACKS: dict[str, dict[str, str]] = {
     "ko": {
         "title": "Static_Triage-GUI — 5-Tool Security Inspection (Local LLM)",
@@ -709,3 +986,24 @@ PACKS: dict[str, dict[str, str]] = {
 def tr(lang: str, key: str) -> str:
     pack = PACKS.get(lang) or PACKS["ko"]
     return pack.get(key) or PACKS["en"].get(key) or PACKS["ko"].get(key, key)
+
+
+def theme_label(lang: str, theme_name: str) -> str:
+    labels = THEME_LABELS.get(lang) or THEME_LABELS["ko"]
+    return labels.get(theme_name, theme_name)
+
+
+def expert_unlimited_label(lang: str) -> str:
+    return EXPERT_UNLIMITED_LABELS.get(
+        lang,
+        EXPERT_UNLIMITED_LABELS["ko"],
+    )
+
+
+def button_help_text(lang: str, kind: str, button: str = "") -> str:
+    templates = BUTTON_HELP_TEMPLATES.get(lang) or BUTTON_HELP_TEMPLATES["ko"]
+    template = templates.get(kind) or templates["action"]
+    text = template.format(button=button)
+    if kind == "expert" and button:
+        return f"[{button}] {text}"
+    return text

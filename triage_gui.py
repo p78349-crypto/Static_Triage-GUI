@@ -21,7 +21,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
-from i18n import SUPPORTED_LANGUAGES, tr
+from i18n import (
+    SUPPORTED_LANGUAGES,
+    button_help_text,
+    expert_unlimited_label,
+    theme_label,
+    tr,
+)
 from gui_result_viewer import (
     CHUNK_SIZE,
     CHUNK_THRESHOLD,
@@ -82,6 +88,7 @@ from theme import (
     load_settings,
     save_settings,
 )
+from tk_hover_help import TkHoverHelp
 from web_export_license import activate_web_export, is_web_export_licensed
 
 MODEL_PRESETS: list[str] = []
@@ -161,11 +168,19 @@ class TriageApp:
             value=str(saved.get("llm_url") or "http://127.0.0.1:11434/v1")
         )
         self.model_var = tk.StringVar(value=str(saved.get("llm_model") or ""))
+        self.llm_unlimited_var = tk.BooleanVar(
+            value=bool(saved.get("llm_unlimited", False))
+        )
         self.respect_gitignore_var = tk.BooleanVar(value=True)
         self.source_only_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value=tr(self.lang, "status_ready"))
 
         self._available_models: list[str] = []
+        self._active_help_widget: tk.Widget | None = None
+        self._pinned_help_widget: tk.Widget | None = None
+        self._pinned_help_tab: tuple[ttk.Notebook, str] | None = None
+        self.help_var = tk.StringVar()
+        self._full_help_text = ""
         self._last_report: dict | None = None
         self._last_ai_text: str = ""
         self._last_ai_notice_key: str | None = None
@@ -253,6 +268,7 @@ class TriageApp:
             "tool_search_root": self.tool_search_root_var.get().strip(),
             "llm_url": self.llm_url_var.get().strip(),
             "llm_model": self.model_var.get().strip(),
+            "llm_unlimited": bool(self.llm_unlimited_var.get()),
             "decepticon_limit_mib": self._static_analysis_limit_mib,
             "tool_enabled": {
                 name: bool(var.get()) for name, var in self.tool_enabled_vars.items()
@@ -494,7 +510,7 @@ class TriageApp:
         self._labels_fg.append((self.lbl_llm_url, "card", "muted"))
 
         ent_url = tk.Entry(
-            p_ai, textvariable=self.llm_url_var, width=30, bg=t["input"], fg=t["fg"],
+            p_ai, textvariable=self.llm_url_var, width=26, bg=t["input"], fg=t["fg"],
             insertbackground=t["fg"], relief="flat", font=FONT_MONO,
         )
         ent_url.pack(side="left", ipady=4, padx=(0, 10))
@@ -505,7 +521,7 @@ class TriageApp:
         self._labels_fg.append((self.lbl_model, "card", "muted"))
 
         ent_model = tk.Entry(
-            p_ai, textvariable=self.model_var, width=22, bg=t["input"], fg=t["fg"],
+            p_ai, textvariable=self.model_var, width=18, bg=t["input"], fg=t["fg"],
             insertbackground=t["fg"], relief="flat", font=FONT_MONO,
         )
         ent_model.pack(side="left", ipady=4, padx=(0, 4))
@@ -517,14 +533,29 @@ class TriageApp:
         self.btn_model.pack(side="left", padx=(0, 8))
         self._buttons_by_parent.append((self.btn_model, "card"))
 
-        self.btn_ping = RoundedButton(p_ai, "", self.check_llm_health, width=88, height=28, parent_bg=t["card"])
+        self.btn_ping = RoundedButton(p_ai, "", self.check_llm_health, width=80, height=28, parent_bg=t["card"])
         self.btn_ping.pack(side="left")
         self._buttons_by_parent.append((self.btn_ping, "card"))
 
-        self.btn_static_limit = RoundedButton(
-            p_ai, "", self._set_static_analysis_limit, width=160, height=28, parent_bg=t["card"]
+        self.chk_llm_unlimited = tk.Checkbutton(
+            p_ai,
+            text="",
+            variable=self.llm_unlimited_var,
+            command=self._on_llm_unlimited_toggle,
+            bg=t["card"],
+            fg=t["fg"],
+            selectcolor=t["input"],
+            activebackground=t["card"],
+            activeforeground=t["fg"],
+            font=FONT_BOLD,
         )
-        self.btn_static_limit.pack(side="left", padx=(8, 0))
+        self.chk_llm_unlimited.pack(side="left", padx=(6, 8))
+        self._checks.append(self.chk_llm_unlimited)
+
+        self.btn_static_limit = RoundedButton(
+            p_ai, "", self._set_static_analysis_limit, width=140, height=28, parent_bg=t["card"]
+        )
+        self.btn_static_limit.pack(side="left")
         self._buttons_by_parent.append((self.btn_static_limit, "card"))
 
         p_tools = tk.Frame(cfg, bg=t["card"])
@@ -844,8 +875,29 @@ class TriageApp:
         lbl_status = tk.Label(
             status_bar, textvariable=self.status_var, bg=t["panel"], fg=t["muted"], font=FONT_UI, anchor="w"
         )
-        lbl_status.pack(fill="x")
+        lbl_status.pack(side="left", fill="x", expand=True)
         self._labels_fg.append((lbl_status, "panel", "muted"))
+        self.lbl_help = tk.Label(
+            status_bar,
+            textvariable=self.help_var,
+            bg=t["panel"],
+            fg=t["fg"],
+            font=FONT_UI,
+            anchor="e",
+            width=96,
+        )
+        self.lbl_help.pack(side="right", padx=(10, 0))
+        self._labels_fg.append((self.lbl_help, "panel", "fg"))
+        self._hover_help = TkHoverHelp(
+            self.lbl_help,
+            self.help_var,
+            default_provider=lambda: button_help_text(
+                self.lang,
+                "default",
+            ),
+            text_provider=self._hover_help_text,
+        )
+        self._bind_button_help()
 
     def _make_text_tab(self, notebook: ttk.Notebook, title_key: str, font: tuple) -> tk.Text:
         t = self.colors
@@ -879,8 +931,186 @@ class TriageApp:
             activebackground=t["accent"], activeforeground=t["accent_fg"], font=FONT_UI,
         )
         for name in THEMES:
-            menu.add_command(label=name, command=lambda n=name: self._apply_theme(n))
+            menu.add_command(
+                label=theme_label(self.lang, name),
+                command=lambda n=name: self._apply_theme(n),
+            )
         menu.tk_popup(self.btn_theme.winfo_rootx(), self.btn_theme.winfo_rooty() + self.btn_theme.winfo_height())
+
+    def _button_help_kind(self, widget: tk.Widget) -> str:
+        if widget in self._nav_buttons.values():
+            return "nav"
+        if widget is self.chk_llm_unlimited:
+            return "expert"
+        if isinstance(widget, tk.Checkbutton):
+            return "toggle"
+        if widget in {
+            self.btn_lang,
+            self.btn_theme,
+            self.btn_model,
+            self.btn_actions,
+            self.btn_hash,
+        }:
+            return "menu"
+        if isinstance(widget, RoundedButton) and widget._accent:
+            return "run"
+        return "action"
+
+    @staticmethod
+    def _widget_help_label(widget: tk.Widget) -> str:
+        if isinstance(widget, RoundedButton):
+            return widget._text
+        text = widget.cget("text")
+        return str(text) if text else widget.winfo_name()
+
+    def _show_widget_help(
+        self,
+        widget: tk.Widget,
+        *,
+        pin: bool = False,
+    ) -> None:
+        self._active_help_widget = widget
+        if pin:
+            self._pinned_help_widget = widget
+            self._pinned_help_tab = None
+        kind = self._button_help_kind(widget)
+        self._set_help_text(
+            button_help_text(
+                self.lang,
+                kind,
+                self._widget_help_label(widget),
+            )
+        )
+
+    def _restore_help(self) -> None:
+        self._active_help_widget = self._pinned_help_widget
+        if self._pinned_help_widget is not None:
+            self._show_widget_help(self._pinned_help_widget)
+        elif self._pinned_help_tab is not None:
+            notebook, tab_key = self._pinned_help_tab
+            self._show_tab_help(notebook, tab_key)
+        else:
+            self._set_help_text(button_help_text(self.lang, "default"))
+
+    def _tab_key(
+        self,
+        notebook: ttk.Notebook,
+        index: int,
+    ) -> str | None:
+        if notebook is self.notebook:
+            keys = (
+                "tab_ai",
+                "tab_static",
+                "tab_rea",
+                "tab_tools",
+                "tab_folder",
+                "tab_pc",
+                "tab_json",
+            )
+        elif notebook is self.tool_results_notebook:
+            keys = (
+                "tool_pipeline",
+                "tool_capa",
+                "tool_floss",
+                "tool_yara",
+            )
+        else:
+            return None
+        return keys[index] if 0 <= index < len(keys) else None
+
+    def _tab_help_at(
+        self,
+        notebook: ttk.Notebook,
+        x: int,
+        y: int,
+    ) -> str | None:
+        try:
+            index = int(notebook.index(f"@{x},{y}"))
+        except (tk.TclError, ValueError):
+            return None
+        return self._tab_key(notebook, index)
+
+    def _show_tab_help(
+        self,
+        notebook: ttk.Notebook,
+        tab_key: str,
+    ) -> None:
+        del notebook
+        label = self._t(tab_key)
+        self._set_help_text(button_help_text(self.lang, "nav", label))
+
+    def _pin_tab_help(
+        self,
+        notebook: ttk.Notebook,
+        event: tk.Event,
+    ) -> None:
+        tab_key = self._tab_help_at(notebook, event.x, event.y)
+        if tab_key is not None:
+            self._pinned_help_widget = None
+            self._pinned_help_tab = (notebook, tab_key)
+            self._show_tab_help(notebook, tab_key)
+
+    def _hover_help_text(
+        self,
+        key: tuple[str, object],
+    ) -> str:
+        source, value = key
+        if source == "widget" and isinstance(value, tk.Widget):
+            kind = self._button_help_kind(value)
+            return button_help_text(
+                self.lang,
+                kind,
+                self._widget_help_label(value),
+            )
+        if source == "tab" and isinstance(value, str):
+            return button_help_text(
+                self.lang,
+                "nav",
+                self._t(value),
+            )
+        return button_help_text(self.lang, "default")
+
+    def _set_help_text(self, text: str) -> None:
+        self._full_help_text = text
+        if hasattr(self, "_hover_help"):
+            self._hover_help.set_text(text)
+        else:
+            self.help_var.set(text)
+
+    def _bind_button_help_widget(self, widget: tk.Widget) -> None:
+        self._hover_help.register_widget(widget, widget)
+
+    def _bind_button_help(self) -> None:
+        def _walk(parent: tk.Widget) -> None:
+            for child in parent.winfo_children():
+                if isinstance(child, (RoundedButton, tk.Checkbutton)):
+                    self._bind_button_help_widget(child)
+                _walk(child)
+
+        _walk(self.root)
+        self._hover_help.register_notebook(
+            self.notebook,
+            lambda index: self._tab_key(self.notebook, index),
+        )
+        self._hover_help.register_notebook(
+            self.tool_results_notebook,
+            lambda index: self._tab_key(
+                self.tool_results_notebook,
+                index,
+            ),
+        )
+        self._hover_help.restore()
+
+    def _on_tab_help_motion(
+        self,
+        notebook: ttk.Notebook,
+        event: tk.Event,
+    ) -> None:
+        tab_key = self._tab_help_at(notebook, event.x, event.y)
+        if tab_key is not None:
+            self._show_tab_help(notebook, tab_key)
+        else:
+            self._restore_help()
 
     def _show_lang_menu(self) -> None:
         t = self.colors
@@ -973,6 +1203,11 @@ class TriageApp:
         self.btn_clear.set_text(self._t("btn_clear"))
         self.btn_actions.set_text(self._t("btn_actions"))
         self.btn_ping.set_text(self._t("btn_ping"))
+        self.chk_llm_unlimited.configure(
+            text=expert_unlimited_label(lang_code)
+        )
+        self._restore_help()
+        self._hover_help.refresh_language()
         self.btn_static_limit.set_text(
             self._t("static_limit_button").format(size=self._static_analysis_limit_mib)
         )
@@ -1454,17 +1689,37 @@ class TriageApp:
             self._select_nav_tab("ai")
             return
         report = self._last_report
+        lang = self.lang
+        unlimited = bool(self.llm_unlimited_var.get())
         self._set_busy(True)
         self.status_var.set(self._t("st_reanalyze").format(model=model))
 
         def _worker() -> None:
             try:
                 if "items" in report:
-                    ai_text = query_folder_audit_llm(report, base_url=llm_url, model=model)
+                    ai_text = query_folder_audit_llm(
+                        report,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 elif report.get("kind") == "local_pc_audit":
-                    ai_text = query_pc_audit_llm(report, base_url=llm_url, model=model)
+                    ai_text = query_pc_audit_llm(
+                        report,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 else:
-                    ai_text = query_local_llm(report, base_url=llm_url, model=model)
+                    ai_text = query_local_llm(
+                        report,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 self.root.after(0, lambda t=ai_text: self._apply_ai_reanalysis(t))
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self._on_error(str(e)))
@@ -1603,6 +1858,9 @@ class TriageApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_llm_unlimited_toggle(self) -> None:
+        self._persist_settings()
+
     def _update_llm_badge(self, ok: bool, models: list[str] | None = None, *, count: int = 0) -> None:
         self._llm_ok = ok
         t = self.colors
@@ -1646,6 +1904,10 @@ class TriageApp:
                 entry.configure(state=tk.DISABLED if busy else tk.NORMAL)
             for check in self._tool_checks.values():
                 check.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        if hasattr(self, "chk_llm_unlimited"):
+            self.chk_llm_unlimited.configure(
+                state=tk.DISABLED if busy else tk.NORMAL
+            )
 
     def start_pc_audit(self) -> None:
         if self._busy:
@@ -1654,6 +1916,8 @@ class TriageApp:
         self.status_var.set(self._t("st_pc_auditing"))
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
+        lang = self.lang
+        unlimited = bool(self.llm_unlimited_var.get())
         analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
 
         def _worker() -> None:
@@ -1666,7 +1930,13 @@ class TriageApp:
                         0,
                         lambda m=model: self.status_var.set(self._t("st_pc_llm").format(model=m)),
                     )
-                    ai_summary = query_pc_audit_llm(pc_audit, base_url=llm_url, model=model)
+                    ai_summary = query_pc_audit_llm(
+                        pc_audit,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 self.root.after(0, lambda: self._render_pc_audit(pc_audit, ai_summary))
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self._on_error(str(e)))
@@ -2187,6 +2457,8 @@ class TriageApp:
         self._cancel_event = cancel_event
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
+        lang = self.lang
+        unlimited = bool(self.llm_unlimited_var.get())
         respect_gi = self.respect_gitignore_var.get()
         source_only = self.source_only_var.get()
         analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
@@ -2199,6 +2471,7 @@ class TriageApp:
                     source_only=source_only,
                     cancel_event=cancel_event,
                     max_analysis_bytes=analysis_limit,
+                    max_files=None if unlimited else 1500,
                 )
                 self._record_folder_audit_history(audit)
                 ai_summary = ""
@@ -2207,7 +2480,13 @@ class TriageApp:
                         0,
                         lambda m=model: self.status_var.set(self._t("st_folder_llm").format(model=m)),
                     )
-                    ai_summary = query_folder_audit_llm(audit, base_url=llm_url, model=model)
+                    ai_summary = query_folder_audit_llm(
+                        audit,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 self.root.after(0, lambda: self._render_folder_audit(audit, ai_summary))
             except InterruptedError:
                 self.root.after(0, self._finish_hash_cancelled)
@@ -3064,6 +3343,8 @@ class TriageApp:
         self.status_var.set(self._t("pipeline_ready"))
         llm_url = self.llm_url_var.get().strip()
         model = self.model_var.get().strip()
+        lang = self.lang
+        unlimited = bool(self.llm_unlimited_var.get())
         executable_paths = {
             name: variable.get().strip() for name, variable in self.tool_path_vars.items()
         }
@@ -3105,7 +3386,13 @@ class TriageApp:
                         0,
                         lambda m=model: self.status_var.set(self._t("llm_requesting").format(model=m)),
                     )
-                    ai_text = query_local_llm(report, base_url=llm_url, model=model)
+                    ai_text = query_local_llm(
+                        report,
+                        base_url=llm_url,
+                        model=model,
+                        lang=lang,
+                        unlimited=unlimited,
+                    )
                 elif use_llm and not model:
                     ai_notice_key = "ai_model_empty_notice"
                     ai_text = self._t(ai_notice_key)
