@@ -315,6 +315,15 @@ class LazyResultTests(unittest.TestCase):
         self.assertNotIn("다크", [theme_label("en", name) for name in THEMES])
         self.assertEqual(theme_label("ko", "다크"), "다크")
 
+    def test_license_dialog_allows_corporate_internal_core_use(self):
+        from i18n import tr
+
+        self.assertIn("회사·기업 내부 업무", tr("ko", "lic_desc"))
+        self.assertIn(
+            "corporate/enterprise internal users",
+            tr("en", "lic_desc"),
+        )
+
     def test_expert_option_fits_single_ai_row_at_1024px(self):
         root = tk.Tk()
         self.addCleanup(root.destroy)

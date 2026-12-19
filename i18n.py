@@ -459,7 +459,8 @@ PACKS: dict[str, dict[str, str]] = {
         "lic_title": "기업용 HTML 웹 보고서 저장 라이선스",
         "lic_desc": (
             "HTML 웹 보고서(.html) 파일 저장은 기업용 유료 라이선스 기능입니다.\n"
-            "개인·일반 사용자는 파일/폴더/PC 점검, 웹 미리보기, JSON·Markdown·TXT 저장을 무료로 계속 이용할 수 있습니다.\n\n"
+            "개인 및 회사·기업 내부 업무 사용자는 파일/폴더/PC 점검, "
+            "웹 미리보기, JSON·Markdown·TXT 저장을 무료로 계속 이용할 수 있습니다.\n\n"
             "기업용 오프라인 시리얼 번호(PHD-SER1....)를 입력하세요:"
         ),
         "lic_activate": "활성화",
@@ -665,7 +666,9 @@ PACKS: dict[str, dict[str, str]] = {
         "lic_title": "Enterprise HTML Web Export License",
         "lic_desc": (
             "Saving HTML Web Reports (.html) requires an Enterprise license.\n"
-            "Personal users can continue using file/folder/PC inspection, Web View preview, and JSON/Markdown/TXT export for free.\n\n"
+            "Personal users and corporate/enterprise internal users can continue "
+            "using file/folder/PC inspection, Web View preview, and "
+            "JSON/Markdown/TXT export for free.\n\n"
             "Enter your Enterprise offline serial key (PHD-SER1....):"
         ),
         "lic_activate": "Activate",
