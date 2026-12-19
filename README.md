@@ -21,9 +21,10 @@ Requires **zero third-party Python packages** or Docker, works offline on low-sp
 - Folder Audit reports read errors and the 1,500-file limit as incomplete and does not use incomplete audits as comparison baselines. Folder Watch processes files found while busy in sequence; failed or user-cancelled files need a manual recheck. PC checks cannot be stopped and report port collection failures explicitly.
 - **Local LLM Auto-Detection & Language Control**: Auto-discovers installed models via `/v1/models` (Ollama `11434/v1`, `llama-server`, LM Studio), enforces the selected UI language in system and user prompts, and supports CLI exit codes (`--fail-on-secret`, `--fail-on-risk`). The optional `Expert ∞` mode is off by default and removes folder/LLM input limits for expert analysis.
 
-### Licensing (Free for Personal Use · Enterprise HTML Web Export)
-- **Free for Personal Users**: File triage, folder audit, PC audit, folder watch, hash integrity checks, AI summaries, temporary browser preview (`Web View`), and `JSON` / `Markdown (.md)` / `TXT` exports are completely free without a license.
-- **Enterprise Feature (`Save → HTML Report`)**: Saving permanent offline HTML / split web reports (`.html`) requires an Enterprise Ed25519 serial key (`STATIC-TRIAGE` / `web-export`), activated via `Actions ▾ → Enterprise Web Export License` or automatically from `licenses\web-export.serial`.
+### Licensing (Free for All Users · Optional HTML Export License)
+
+- **Free for Personal & Enterprise Use:** File triage, folder audit, PC audit, folder watch, hash integrity checks, AI summaries, temporary browser preview (`Web View`), and `JSON` / `Markdown (.md)` / `TXT` exports are **completely free for personal and corporate/enterprise internal use** without a license.
+- **Licensed Feature (`Save → HTML Report`):** Only saving permanent offline HTML / split web reports (`.html`) requires an Ed25519 serial key (`STATIC-TRIAGE` / `web-export`), activated via `Actions ▾ → Enterprise Web Export License` or automatically from `licenses\web-export.serial`.
 
 ### Hash comparison failures and recovery
 
@@ -106,9 +107,9 @@ Docker Desktop is only required if you also want to run the full `Decepticon` co
 ## License & Disclaimer
 
 - **This GUI & Wrapper**: Distributed under **CC BY-NC-SA 4.0** ([LICENSE](./LICENSE)).
-  - **Free for Personal / Research Use**: File/folder/PC inspection, folder watch, hash checks, AI summaries, Web View preview, and JSON/Markdown/TXT export are free.
-  - **Commercial / Enterprise & HTML Web Report Export**: Requires a separate Enterprise license (Ed25519 serial activation). Unauthorized commercial use or proprietary redistribution is prohibited.
-- Integrated 5 open-source tools (external integration without bundling; each keeps its own upstream license):
+- **Free Core Usage (Personal & Commercial Internal Use):** All inspection, hashing, preview (`Web View`), and `JSON`/`Markdown`/`TXT` export features are free in personal, academic, and enterprise environments. The project owner grants a limited exception to the CC BY-NC-SA commercial-use restriction for internal business and corporate use of the unmodified core features.
+- **Restricted / Licensed Scope:** Permanent offline HTML report export (`Save → HTML Report`), commercial resale, and proprietary redistribution require a separate license (`Ed25519` serial activation where applicable).
+- **Integrated 5 open-source tools** (external integration without bundling; each keeps its own upstream license):
   - **Decepticon**: Apache License 2.0
   - **REA (`rea-agents`)**: MIT License
   - **FLARE CAPA**: Apache License 2.0

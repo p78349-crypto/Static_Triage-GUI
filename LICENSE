@@ -1,12 +1,20 @@
 ﻿Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
 
-"Distributed under CC BY-NC-SA 4.0 License. Free for personal/research use. Commercial utilization or Enterprise HTML Web Export requires a separate commercial license."
+"Distributed under CC BY-NC-SA 4.0 License. Core use is free for personal, academic, and corporate/enterprise internal use. Permanent HTML report export, commercial resale, and proprietary redistribution require a separate license."
 
-(CC BY-NC-SA 4.0 라이선스에 따라 배포됩니다. 개인 및 연구용으로는 무료이며, 상업적·기업용 활용 및 HTML 웹 보고서 저장 기능은 별도 라이선스가 필요합니다.)
+(CC BY-NC-SA 4.0 라이선스에 따라 배포됩니다. 핵심 기능은 개인, 학술, 회사·기업 내부 사용에 무료이며, 영구 HTML 보고서 저장, 상업적 재판매 및 독점적 재배포는 별도 라이선스가 필요합니다.)
+
+Explicit additional permission from the project owner:
+- Internal business and corporate use of the unmodified core inspection, hashing, preview, and JSON/Markdown/TXT export features is permitted without a separate license.
+- This exception does not grant permission to resell the project, sublicense it, distribute a proprietary derivative, or enable permanent offline HTML report export without the applicable separate license.
+
+(프로젝트 권리자의 명시적 추가 허용:
+- 수정하지 않은 핵심 점검, 해시, 미리보기 및 JSON/Markdown/TXT 저장 기능의 회사·기업 내부 업무 사용은 별도 라이선스 없이 허용됩니다.
+- 이 예외는 프로젝트 재판매, 재라이선스, 독점 파생본 배포 또는 해당 별도 라이선스 없는 영구 오프라인 HTML 보고서 저장 허용을 포함하지 않습니다.)
 
 Summary of Terms:
 - Attribution (BY): You must give appropriate credit, provide a link to the license, and indicate if changes were made.
-- NonCommercial (NC): You may not use the material for commercial purposes without a separate commercial/enterprise license.
+- NonCommercial (NC): Except for the explicit internal-use permission above, commercial use requires a separate license.
 - ShareAlike (SA): If you remix, transform, or build upon the material, you must distribute your contributions under the same license as the original.
 
 Full license text:
