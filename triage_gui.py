@@ -2939,6 +2939,8 @@ class TriageApp:
         app_items = audit.get("app_items") or [
             x for x in audit["items"] if not x.get("is_runtime")
         ]
+        prod_app_items = [x for x in app_items if not x.get("is_test")]
+        test_items = [x for x in app_items if x.get("is_test")]
         all_items = audit["items"]
 
         def _sort_key(x: dict) -> tuple:
@@ -2959,30 +2961,50 @@ class TriageApp:
 
         info_cnt = audit.get("app_info_count", 0)
         info_txt = f" · 참고 {info_cnt}개" if info_cnt else ""
+        test_cnt = audit.get("test_scanned_count", len(test_items))
+        test_flag_cnt = audit.get("test_flagged_count", 0)
+        test_txt = f" | 테스트 제외 {test_cnt}개(주의 {test_flag_cnt}개)" if test_cnt else ""
         lines: list[str] = [
             f"=== 배포 폴더 일괄 보안 점검: {audit['root']} ===",
             (
-                f"순수 앱 파일: {len(app_items)}개 (주의 {audit.get('app_flagged_count', 0)}개{info_txt} | "
-                f"소스 {audit.get('source_scanned_count', len(app_items))} / 바이너리 {audit.get('binary_scanned_count', 0)}) | "
-                f"전체(런타임 포함): {audit['scanned_count']}개 (주의 {audit['flagged_count']}개)"
+                f"순수 앱 파일: {len(prod_app_items)}개 (주의 {audit.get('app_flagged_count', 0)}개{info_txt} | "
+                f"소스 {audit.get('source_scanned_count', len(prod_app_items))} / 바이너리 {audit.get('binary_scanned_count', 0)})"
+                f"{test_txt} | 전체(런타임 포함): {audit['scanned_count']}개 (주의 {audit['flagged_count']}개)"
             ),
             *( [release_line] if release_line else [] ),
             "",
-            "=== [1] 순수 앱 파일 점검 결과 (런타임 제외) ===",
+            "=== [1] 순수 앱 파일 점검 결과 (런타임·테스트 제외) ===",
             "-" * 96,
             f"{'상태/플래그':<40} {'엔트로피':>8} {'위험':>4} {'크기':>10}  파일",
             "-" * 96,
         ]
-        for item in sorted(app_items, key=_sort_key):
+        for item in sorted(prod_app_items, key=_sort_key):
             flag_str = ", ".join(item["flags"])
             lines.append(
                 f"{flag_str:<40} {item['entropy']:>8.3f} {item['risk_score']:>4} {item['size_bytes']:>10}  {item['rel_path']}"
             )
 
+        if test_items:
+            lines.extend(
+                [
+                    "",
+                    f"=== [2] 테스트·검증 파일 요약 ({len(test_items)}개 — 기본 요약에서 분리됨, 주의 {test_flag_cnt}개) ===",
+                ]
+            )
+            test_only_flagged = [
+                it for it in sorted(test_items, key=_sort_key)
+                if it["flags"] not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
+            ]
+            for item in test_only_flagged[:20]:
+                flag_str = ", ".join(item["flags"])
+                lines.append(
+                    f"{flag_str:<40} {item['entropy']:>8.3f} {item['risk_score']:>4} {item['size_bytes']:>10}  {item['rel_path']}"
+                )
+
         lines.extend(
             [
                 "",
-                "=== [2] 전체 파일 점검 결과 (런타임 포함) ===",
+                f"=== [{'3' if test_items else '2'}] 전체 파일 점검 결과 (런타임 포함) ===",
                 "-" * 96,
                 f"{'상태/플래그':<40} {'엔트로피':>8} {'위험':>4} {'크기':>10}  파일",
                 "-" * 96,

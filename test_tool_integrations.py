@@ -1322,6 +1322,25 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("1) [용량 상한 초과]", guidance)
         self.assertIn("2) [대용량 설치기]", guidance)
 
+    def test_folder_audit_separates_test_files_from_prod_app_flagged_count(self) -> None:
+        from local_triage import audit_directory
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            val_dir = root / "validation"
+            val_dir.mkdir()
+            (val_dir / "test_secret.py").write_text(
+                'api_key = "sk-12345678901234567890"\n',
+                encoding="utf-8",
+            )
+
+            audit = audit_directory(root)
+            self.assertEqual(audit["app_scanned_count"], 1)
+            self.assertEqual(audit["app_flagged_count"], 0)
+            self.assertEqual(audit["test_scanned_count"], 1)
+            self.assertEqual(audit["test_flagged_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

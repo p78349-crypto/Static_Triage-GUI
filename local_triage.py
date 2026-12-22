@@ -3732,6 +3732,30 @@ RUNTIME_PATH_PARTS = {
     "lib",
 }
 
+TEST_PATH_PARTS = {
+    "test",
+    "tests",
+    "validation",
+    "spec",
+    "specs",
+    "__tests__",
+}
+
+
+def _is_test_rel_path(rel_path: str) -> bool:
+    p = Path(rel_path.replace("\\", "/"))
+    dir_parts = {part.lower() for part in p.parts[:-1]}
+    if dir_parts & TEST_PATH_PARTS:
+        return True
+    name = p.name.lower()
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith("_spec.py")
+        or ".test." in name
+        or ".spec." in name
+    )
+
 AUDIT_EXTENSIONS = {
     ".py",
     ".pyd",
@@ -3861,6 +3885,7 @@ def audit_directory(
         rel = str(path.relative_to(root_dir))
         rel_parts_lower = {part.lower() for part in Path(rel).parts[:-1]}
         is_runtime = bool(rel_parts_lower & RUNTIME_PATH_PARTS)
+        is_test = _is_test_rel_path(rel)
         is_binary = ext in BINARY_EXTENSIONS
         is_trusted = str(rep.get("sha256", "")).lower() in trusted_hashes
         if is_trusted:
@@ -3877,6 +3902,7 @@ def audit_directory(
                 "full_path": str(path),
                 "ext": ext,
                 "is_runtime": is_runtime,
+                "is_test": is_test,
                 "is_binary": is_binary,
                 "size_bytes": rep["size_bytes"],
                 "mtime_ns": rep["mtime_ns"],
@@ -3895,12 +3921,15 @@ def audit_directory(
 
     _non_flagged = (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
     app_items = [r for r in rows if not r["is_runtime"]]
+    prod_app_items = [r for r in app_items if not r.get("is_test")]
+    test_items = [r for r in app_items if r.get("is_test")]
     runtime_items = [r for r in rows if r["is_runtime"]]
-    source_items = [r for r in app_items if not r["is_binary"]]
-    binary_items = [r for r in app_items if r["is_binary"]]
+    source_items = [r for r in prod_app_items if not r["is_binary"]]
+    binary_items = [r for r in prod_app_items if r["is_binary"]]
     flagged = [r for r in rows if r["flags"] not in _non_flagged]
-    app_flagged = [r for r in app_items if r["flags"] not in _non_flagged]
-    app_info = [r for r in app_items if r["flags"] == ["참고_평문_PY"]]
+    app_flagged = [r for r in prod_app_items if r["flags"] not in _non_flagged]
+    test_flagged = [r for r in test_items if r["flags"] not in _non_flagged]
+    app_info = [r for r in prod_app_items if r["flags"] == ["참고_평문_PY"]]
 
     top_names = {
         p.name.lower()
@@ -3928,9 +3957,11 @@ def audit_directory(
         "errors": errors,
         "scanned_count": len(rows),
         "flagged_count": len(flagged),
-        "app_scanned_count": len(app_items),
+        "app_scanned_count": len(prod_app_items),
         "app_flagged_count": len(app_flagged),
         "app_info_count": len(app_info),
+        "test_scanned_count": len(test_items),
+        "test_flagged_count": len(test_flagged),
         "source_scanned_count": len(source_items),
         "binary_scanned_count": len(binary_items),
         "runtime_scanned_count": len(runtime_items),
