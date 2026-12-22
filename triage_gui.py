@@ -2943,19 +2943,30 @@ class TriageApp:
 
         def _sort_key(x: dict) -> tuple:
             return (
-                x["flags"] == ["양호"],
+                x["flags"] in (["양호"], ["신뢰 예외"], ["참고_평문_PY"]),
+                x["flags"] == ["참고_평문_PY"],
                 -x.get("secret_count", 0),
                 -x.get("security_hint_count", 0),
                 -x["risk_score"],
             )
 
+        rel_chk = audit.get("release_checks") or {}
+        release_line = ""
+        if isinstance(rel_chk, dict) and rel_chk:
+            lic_txt = "있음" if rel_chk.get("has_license") else "누락"
+            dep_txt = "있음" if rel_chk.get("has_dependency_manifest") else "누락"
+            release_line = f"배포 누락 체크: 라이선스({lic_txt}) · 의존성 명세({dep_txt})"
+
+        info_cnt = audit.get("app_info_count", 0)
+        info_txt = f" · 참고 {info_cnt}개" if info_cnt else ""
         lines: list[str] = [
             f"=== 배포 폴더 일괄 보안 점검: {audit['root']} ===",
             (
-                f"순수 앱 파일: {len(app_items)}개 (주의 {audit.get('app_flagged_count', 0)}개 | "
+                f"순수 앱 파일: {len(app_items)}개 (주의 {audit.get('app_flagged_count', 0)}개{info_txt} | "
                 f"소스 {audit.get('source_scanned_count', len(app_items))} / 바이너리 {audit.get('binary_scanned_count', 0)}) | "
                 f"전체(런타임 포함): {audit['scanned_count']}개 (주의 {audit['flagged_count']}개)"
             ),
+            *( [release_line] if release_line else [] ),
             "",
             "=== [1] 순수 앱 파일 점검 결과 (런타임 제외) ===",
             "-" * 96,

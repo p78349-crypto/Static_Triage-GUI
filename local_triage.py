@@ -2521,17 +2521,47 @@ def build_actionable_guidance(
             )
             actions.append("1) 외부 배포 전에 해당 키/비밀번호를 파일에서 지우고 환경변수나 별도 설정으로 분리하세요.")
         if flagged:
+            non_info = [
+                it for it in items
+                if it.get("flags") not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
+            ]
+            has_api_or_sec = any(
+                it.get("risk_score", 0) > 0
+                or it.get("security_hint_count", 0) > 0
+                or it.get("net_count", 0) > 0
+                or any("VBS" in f or "저엔트로피" in f for f in (it.get("flags") or []))
+                for it in non_info
+            )
+            has_large_py = any(
+                "평문_PY_대용량" in (it.get("flags") or [])
+                for it in non_info
+            )
+            if has_api_or_sec and has_large_py:
+                reason_desc = "위험 API·보안 키워드 또는 대용량 평문 코드(64 KiB 초과)가 포함된 파일이 있습니다."
+            elif has_api_or_sec:
+                reason_desc = "위험 API, 보안 키워드, 네트워크 문자열 또는 오탐 주의 패턴이 포함된 파일이 있습니다."
+            else:
+                reason_desc = "64 KiB를 초과하는 대용량 평문 Python 소스 파일이 있습니다."
             reasons.append(
-                f"• [Flagged Files: {flagged}건] 위험 API 또는 높은 엔트로피/보안 키워드가 포함된 파일이 있습니다.\n"
-                f"  → 쉬운 설명: 정상 코드일 수도 있지만 백신 오탐이나 민감 정보 노출 가능성이 있는 파일들입니다."
+                f"• [Flagged Files: {flagged}건] {reason_desc}\n"
+                f"  → 쉬운 설명: 정상 코드일 수도 있지만 배포 전 불필요한 노출이나 오탐 가능성이 없는지 확인이 필요합니다."
             )
             actions.append("2) '폴더 일괄 점검' 탭에서 '주의'로 표시된 파일만 골라 실제 필요한 파일인지 확인하세요.")
         elif not report.get("incomplete"):
+            info_cnt = report.get("app_info_count", 0)
+            info_note = f" (참고용 평문 .py {info_cnt}건 제외)" if info_cnt else ""
             reasons.append(
-                "• [Clean Audit] 시크릿 노출이나 주요 위험 플래그가 발견되지 않았습니다.\n"
+                f"• [Clean Audit] 시크릿 노출이나 주요 위험 플래그가 발견되지 않았습니다{info_note}.\n"
                 "  → 쉬운 설명: 현재 점검 기준으로는 배포에 문제가 될 만한 흔적이 보이지 않습니다."
             )
             actions.append("1) 필요 시 '저장' 버튼으로 점검 결과를 보관하고 배포를 진행하세요.")
+        rel_chk = report.get("release_checks")
+        if isinstance(rel_chk, dict):
+            lic_txt = "있음" if rel_chk.get("has_license") else "누락"
+            dep_txt = "있음" if rel_chk.get("has_dependency_manifest") else "누락"
+            reasons.append(
+                f"• [배포 누락 체크] 라이선스 파일({lic_txt}) · 의존성 명세({dep_txt})"
+            )
         if report.get("incomplete"):
             reasons.append(
                 f"• [검사 미완료] 읽기·분석 실패 {len(report.get('errors', []))}건"
@@ -3787,10 +3817,14 @@ def audit_directory(
         hint_cnt = len(rep.get("security_hints", []))
 
         flags: list[str] = []
+        info_flags: list[str] = []
         if ext == ".vbs":
             flags.append("VBS_백신오탐주의")
-        if ext == ".py" and path.stat().st_size > 2048:
+        py_size = path.stat().st_size
+        if ext == ".py" and py_size > 64 * 1024:
             flags.append("평문_PY_대용량")
+        elif ext == ".py" and py_size > 2048:
+            info_flags.append("참고_평문_PY")
         if ext in {".bin", ".serial"} and ent < 5.0:
             flags.append("저엔트로피_데이터(평문의심)")
         if secret_cnt > 0:
@@ -3809,8 +3843,12 @@ def audit_directory(
         is_trusted = str(rep.get("sha256", "")).lower() in trusted_hashes
         if is_trusted:
             final_flags = ["신뢰 예외"]
+        elif flags:
+            final_flags = flags
+        elif info_flags:
+            final_flags = info_flags
         else:
-            final_flags = flags if flags else ["양호"]
+            final_flags = ["양호"]
         rows.append(
             {
                 "rel_path": rel,
@@ -3833,12 +3871,30 @@ def audit_directory(
             }
         )
 
+    _non_flagged = (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
     app_items = [r for r in rows if not r["is_runtime"]]
     runtime_items = [r for r in rows if r["is_runtime"]]
     source_items = [r for r in app_items if not r["is_binary"]]
     binary_items = [r for r in app_items if r["is_binary"]]
-    flagged = [r for r in rows if r["flags"] not in (["양호"], ["신뢰 예외"])]
-    app_flagged = [r for r in app_items if r["flags"] not in (["양호"], ["신뢰 예외"])]
+    flagged = [r for r in rows if r["flags"] not in _non_flagged]
+    app_flagged = [r for r in app_items if r["flags"] not in _non_flagged]
+    app_info = [r for r in app_items if r["flags"] == ["참고_평문_PY"]]
+
+    top_names = {
+        p.name.lower()
+        for p in root_dir.iterdir()
+        if p.is_file()
+    } if root_dir.is_dir() else set()
+    has_license = any(
+        n.startswith(("license", "copying", "third_party_notices"))
+        for n in top_names
+    )
+    has_dependency_manifest = any(
+        n in {"requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py", "package.json", "cargo.toml", "go.mod", "environment.yml"}
+        or (n.startswith("requirements") and n.endswith(".txt"))
+        for n in top_names
+    )
+
     return {
         "hash_algorithm": "SHA-256",
         "hash_algorithms": ["SHA-256", "SHA-512"],
@@ -3852,10 +3908,15 @@ def audit_directory(
         "flagged_count": len(flagged),
         "app_scanned_count": len(app_items),
         "app_flagged_count": len(app_flagged),
+        "app_info_count": len(app_info),
         "source_scanned_count": len(source_items),
         "binary_scanned_count": len(binary_items),
         "runtime_scanned_count": len(runtime_items),
         "skipped_runtime_files": skipped_runtime,
+        "release_checks": {
+            "has_license": has_license,
+            "has_dependency_manifest": has_dependency_manifest,
+        },
         "app_items": app_items,
         "items": rows,
     }

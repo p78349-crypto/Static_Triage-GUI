@@ -1279,6 +1279,28 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(out_txt, "Hello world")
         self.assertEqual(chunks, ["Hello ", "world"])
 
+    def test_folder_audit_separates_small_plain_py_info_and_checks_release_files(self) -> None:
+        from local_triage import audit_directory, build_actionable_guidance
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "LICENSE").write_text("MIT", encoding="utf-8")
+            (root / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+            (root / "module.py").write_text("# comment\n" * 350, encoding="utf-8")  # ~3.5 KB, risk 0
+
+            audit = audit_directory(root)
+            self.assertEqual(audit["app_scanned_count"], 1)
+            self.assertEqual(audit["app_flagged_count"], 0)
+            self.assertEqual(audit["app_info_count"], 1)
+            self.assertEqual(audit["app_items"][0]["flags"], ["참고_평문_PY"])
+            self.assertTrue(audit["release_checks"]["has_license"])
+            self.assertTrue(audit["release_checks"]["has_dependency_manifest"])
+
+            guidance = build_actionable_guidance(audit, lang="ko")
+            self.assertIn("Clean Audit", guidance)
+            self.assertIn("참고용 평문 .py 1건 제외", guidance)
+            self.assertIn("라이선스 파일(있음) · 의존성 명세(있음)", guidance)
+
 
 if __name__ == "__main__":
     unittest.main()
