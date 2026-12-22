@@ -1301,6 +1301,27 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertIn("참고용 평문 .py 1건 제외", guidance)
             self.assertIn("라이선스 파일(있음) · 의존성 명세(있음)", guidance)
 
+    def test_folder_audit_incomplete_zero_scanned_provides_actionable_steps(self) -> None:
+        from local_triage import build_actionable_guidance
+
+        audit = {
+            "root": r"D:\hermes-agent",
+            "scanned_count": 0,
+            "flagged_count": 0,
+            "app_scanned_count": 0,
+            "app_flagged_count": 0,
+            "incomplete": True,
+            "truncated": False,
+            "errors": [{"path": "setup.exe", "error": "exceeds 64 MiB limit"}],
+            "release_checks": {"has_license": False, "has_dependency_manifest": False},
+            "app_items": [],
+            "items": [],
+        }
+        guidance = build_actionable_guidance(audit, lang="ko")
+        self.assertIn("0개 스캔 기준(미검사 포함)", guidance)
+        self.assertIn("1) [용량 상한 초과]", guidance)
+        self.assertIn("2) [대용량 설치기]", guidance)
+
 
 if __name__ == "__main__":
     unittest.main()

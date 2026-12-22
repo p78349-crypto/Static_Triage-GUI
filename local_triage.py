@@ -2559,14 +2559,36 @@ def build_actionable_guidance(
         if isinstance(rel_chk, dict):
             lic_txt = "있음" if rel_chk.get("has_license") else "누락"
             dep_txt = "있음" if rel_chk.get("has_dependency_manifest") else "누락"
+            scan_note = (
+                " — 0개 스캔 기준(미검사 포함)"
+                if report.get("incomplete") and report.get("scanned_count", 0) == 0
+                else ""
+            )
             reasons.append(
-                f"• [배포 누락 체크] 라이선스 파일({lic_txt}) · 의존성 명세({dep_txt})"
+                f"• [배포 누락 체크] 라이선스 파일({lic_txt}) · 의존성 명세({dep_txt}){scan_note}"
             )
         if report.get("incomplete"):
+            errs = report.get("errors", [])
             reasons.append(
-                f"• [검사 미완료] 읽기·분석 실패 {len(report.get('errors', []))}건"
+                f"• [검사 미완료] 읽기·분석 실패 {len(errs)}건"
                 f"{', 검사 개수 제한 도달' if report.get('truncated') else ''}."
             )
+            if not actions:
+                err_blob = " ".join(str(e.get("error", "")) for e in errs if isinstance(e, dict)).lower()
+                if any(k in err_blob for k in ("exceed", "limit", "mib", "size")):
+                    actions.append(
+                        "1) [용량 상한 초과] 제어판에서 '한도(MiB)'를 높이거나 '모든 제한 없음'으로 재점검하세요."
+                    )
+                    actions.append(
+                        "2) [대용량 설치기] 설치기 파일은 '파일 분석 → 작업 ▾ → 설치기·압축 내부 추출 후 폴더 점검'으로 안전 추출 뒤 검사하세요."
+                    )
+                else:
+                    actions.append(
+                        "1) [접근·잠금 확인] 미검사 파일의 읽기 권한, 경로 길이 또는 다른 프로세스 점유 여부를 확인한 뒤 다시 점검하세요."
+                    )
+                    actions.append(
+                        "2) [잠긴 파일 점검] 계속 접근이 거부되면 '잠긴 파일 관리'에서 점유 프로세스와 차단 원인을 확인하세요."
+                    )
             actions.append("※ 미검사 항목을 확인하고 재검사하기 전에는 안전하다고 판단하지 마세요.")
         return "\n".join([
             "=== [권장 다음 단계 — 전문가 지표 + 일반 사용자 안내] ===",
