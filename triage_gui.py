@@ -1526,7 +1526,9 @@ class TriageApp:
             self._load_pending_text(widget)
 
     def _load_pending_text(self, widget: tk.Text) -> None:
-        content = self._pending_tab_texts.pop(widget)
+        content = self._pending_tab_texts.pop(widget, None)
+        if content is None:
+            return
         if isinstance(content, str):
             self._set_text(widget, content)
             return
@@ -2036,6 +2038,7 @@ class TriageApp:
 
     def _apply_ai_reanalysis(self, ai_text: str) -> None:
         self._last_ai_text = ai_text
+        self._last_ai_notice_key = None
         if self._last_report:
             self._set_text(
                 self.txt_ai,

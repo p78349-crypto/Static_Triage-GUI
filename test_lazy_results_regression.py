@@ -517,6 +517,35 @@ class LazyResultTests(unittest.TestCase):
             app._apply_language(lang_code, persist=False)
             self.assertEqual(app.btn_lang._text, "Language ▾")
 
+    def test_apply_ai_reanalysis_clears_static_notice_key(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        sample_report = {
+            "file": "sample.exe",
+            "size_bytes": 128,
+            "sha256": "a" * 64,
+            "binary": {"format": "pe", "architecture": "x64", "bitness": 64},
+            "packer": {"likely_packed": False, "max_entropy": 4.2},
+            "symbols": {"risk_score": 1, "severity": "low"},
+            "tools": {},
+            "pipeline": {"stages": [], "order": ["decepticon"]},
+        }
+        app._render_results(
+            sample_report,
+            None,
+            app._t("ai_static_only_notice"),
+            ai_notice_key="ai_static_only_notice",
+            record_history=False,
+        )
+        self.assertEqual(app._last_ai_notice_key, "ai_static_only_notice")
+
+        with patch("triage_gui.record_recent_history"):
+            app._apply_ai_reanalysis("실제 LLM 요약 본문")
+        self.assertIsNone(app._last_ai_notice_key)
+        app._apply_language("en", persist=False)
+        self.assertEqual(app._last_ai_text, "실제 LLM 요약 본문")
+
     def test_button_help_templates_cover_every_language(self):
         from i18n import SUPPORTED_LANGUAGES, button_help_text
 

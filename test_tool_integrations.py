@@ -1141,6 +1141,43 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("create process on Windows", md_out)
         self.assertLess(len(md_out.encode("utf-8")), 32 * 1024)
 
+    def test_guidance_distinguishes_lightweight_skipped_and_overlay_yara(self) -> None:
+        from local_triage import build_actionable_guidance
+
+        report = {
+            "file": "Hermes-setup.exe",
+            "sha256": "e" * 64,
+            "symbols": {"risk_score": 19},
+            "packer": {"likely_packed": True, "entropy": 7.5},
+            "pe_overlay": {
+                "original_size_bytes": 1024 * 1024 * 1024,
+                "pe_core_size_bytes": 946176,
+                "overlay_size_bytes": 1024 * 1024 * 1024 - 946176,
+            },
+            "tools": {
+                "capa": {"status": "skipped"},
+                "floss": {"status": "skipped"},
+                "yara": {"status": "skipped"},
+            },
+            "pipeline": {
+                "order": ["decepticon", "rea", "capa", "floss", "yara"],
+                "stages": [
+                    {"name": "decepticon", "status": "ok"},
+                    {"name": "rea", "status": "ok"},
+                    {"name": "capa", "status": "skipped"},
+                    {"name": "floss", "status": "skipped"},
+                    {"name": "yara", "status": "skipped"},
+                ],
+            },
+        }
+        guidance = build_actionable_guidance(report, lang="ko")
+        self.assertIn("경량 모드 — 선택 검사 생략", guidance)
+        self.assertNotIn("[검사 미완료]", guidance)
+        self.assertIn("YARA는 실행되지 않음", guidance)
+        self.assertNotIn("YARA·해시·서명을 검증", guidance)
+        self.assertIn("[검토 권장]", guidance)
+        self.assertNotIn("[실행 금지]", guidance)
+
 
 if __name__ == "__main__":
     unittest.main()

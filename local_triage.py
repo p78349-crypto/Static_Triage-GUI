@@ -2554,10 +2554,15 @@ def build_actionable_guidance(
     entropy = packer.get("entropy", "-")
     signed = risk_exp["signed"]
     stages = (report.get("pipeline") or {}).get("stages") or []
+    skipped_by_profile = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") == "skipped"
+    ]
     incomplete = [
         st["name"].upper()
         for st in stages
-        if st.get("status") not in {"ok", "not_applicable"}
+        if st.get("status") not in {"ok", "not_applicable", "skipped"}
     ]
 
     reasons = []
@@ -2587,6 +2592,10 @@ def build_actionable_guidance(
     if non_pe_file:
         reasons.append(
             "• [해당 없음] ASLR / DEP / CFG는 PE 실행 파일이 아니므로 검사 대상이 아닙니다."
+        )
+    if skipped_by_profile:
+        reasons.append(
+            f"• [경량 모드 — 선택 검사 생략] {', '.join(skipped_by_profile)} 도구는 제어판 설정에 의해 생략되었습니다."
         )
     if incomplete:
         reasons.append(
@@ -2696,10 +2705,19 @@ def build_actionable_guidance(
         )
     if "pe_overlay" in report:
         ov = report["pe_overlay"]
+        yara_ran = any(
+            st.get("name") == "yara" and st.get("status") == "ok"
+            for st in stages
+        )
+        overlay_scope = (
+            "Overlay 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+            if yara_ran
+            else "Overlay 포함 전체 파일로 해시·서명을 검증했습니다(YARA는 실행되지 않음)."
+        )
         reasons.append(
             f"• [대용량 PE 분리 분석] 전체 {ov.get('original_size_bytes', 0) / (1024 * 1024):.1f} MiB 중 "
             f"PE 코어({ov.get('pe_core_size_bytes', 0) / (1024 * 1024):.2f} MiB)로 정적/행위 분석을 수행하고, "
-            f"Overlay 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+            f"{overlay_scope}"
         )
     if "model_inspection" in report:
         mi = report["model_inspection"]
@@ -2717,9 +2735,19 @@ def build_actionable_guidance(
         )
 
     if overall["severity"] == "high":
-        actions.append("1) [실행 금지] 이 파일을 더블클릭해 실행하지 마세요.")
-        actions.append("2) [위치 확인 및 격리] '작업 ▾ → 파일 위치 열기'로 위치를 확인한 뒤, 출처가 불분명하면 삭제하거나 격리 폴더로 옮기세요.")
-        actions.append("3) [추가 확인] '작업 ▾ → SHA-256 복사'로 평판을 조회하거나, 전문가 심층 분석이 필요하면 '워크스페이스 복사'를 이용하세요.")
+        lightweight_low_signal = (
+            bool(skipped_by_profile)
+            and (overall["risk_score"] is None or overall["risk_score"] < 40)
+            and overall["yara_matches"] == 0
+            and overall["capa_rules"] == 0
+        )
+        if lightweight_low_signal:
+            actions.append("1) [검토 권장] 출처·해시 확인 후 격리/검토 권장 (경량 모드 기준 고위험 시그니처는 없으나 무서명 또는 패킹 단서가 있습니다).")
+            actions.append("2) [추가 검증] 필요 시 [제어판]에서 CAPA·FLOSS·YARA를 켜고 '기존 결과 AI 분석' 또는 재분석으로 심층 확인하세요.")
+        else:
+            actions.append("1) [실행 금지] 이 파일을 더블클릭해 실행하지 마세요.")
+            actions.append("2) [위치 확인 및 격리] '작업 ▾ → 파일 위치 열기'로 위치를 확인한 뒤, 출처가 불분명하면 삭제하거나 격리 폴더로 옮기세요.")
+            actions.append("3) [추가 확인] '작업 ▾ → SHA-256 복사'로 평판을 조회하거나, 전문가 심층 분석이 필요하면 '워크스페이스 복사'를 이용하세요.")
     elif (
         isinstance(batch_result, dict)
         and batch_result.get("status") == "ok"
@@ -2879,10 +2907,15 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
     rea_summary = report.get("rea") or {}
     signed = (rea_summary.get("certificates") or {}).get("signed") if rea_summary.get("available") else None
     stages = (report.get("pipeline") or {}).get("stages") or []
+    skipped_by_profile = [
+        st["name"].upper()
+        for st in stages
+        if st.get("status") == "skipped"
+    ]
     incomplete = [
         st["name"].upper()
         for st in stages
-        if st.get("status") not in {"ok", "not_applicable"}
+        if st.get("status") not in {"ok", "not_applicable", "skipped"}
     ]
 
     reasons = []
@@ -2919,6 +2952,11 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
         reasons.append(
             "• [Not applicable] ASLR / DEP / CFG checks require "
             "a PE executable."
+        )
+    if skipped_by_profile:
+        reasons.append(
+            "• [Lightweight mode — selected checks skipped] "
+            f"{', '.join(skipped_by_profile)} skipped per control panel settings."
         )
     if incomplete:
         reasons.append(
@@ -3007,9 +3045,19 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
         )
 
     if overall["severity"] == "high":
-        actions.append("1) [Do Not Run] Avoid double-clicking or executing this file.")
-        actions.append("2) [Locate & Quarantine] Use 'Actions ▾ → Open File Location', then delete or quarantine if untrusted.")
-        actions.append("3) [Verify] Copy SHA-256 for reputation lookup or copy to Decepticon workspace for deeper review.")
+        lightweight_low_signal = (
+            bool(skipped_by_profile)
+            and (overall["risk_score"] is None or overall["risk_score"] < 40)
+            and overall["yara_matches"] == 0
+            and overall["capa_rules"] == 0
+        )
+        if lightweight_low_signal:
+            actions.append("1) [Review Recommended] Verify publisher/hash and quarantine or review before running.")
+            actions.append("2) [Deeper Scan] Enable CAPA/FLOSS/YARA in Control Panel if deeper verification is needed.")
+        else:
+            actions.append("1) [Do Not Run] Avoid double-clicking or executing this file.")
+            actions.append("2) [Locate & Quarantine] Use 'Actions ▾ → Open File Location', then delete or quarantine if untrusted.")
+            actions.append("3) [Verify] Copy SHA-256 for reputation lookup or copy to Decepticon workspace for deeper review.")
     elif (
         isinstance(batch_result, dict)
         and batch_result.get("status") == "ok"
