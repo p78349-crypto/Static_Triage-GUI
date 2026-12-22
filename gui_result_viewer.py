@@ -62,7 +62,9 @@ def build_web_preview(
     preview_dir = Path(tempfile.gettempdir()) / "static_triage_preview"
     preview_dir.mkdir(parents=True, exist_ok=True)
     target = preview_dir / "triage_preview.html"
-    written = export_html_bundle(target, report, ai_text, lang=lang)
+    written = export_html_bundle(
+        target, report, ai_text, lang=lang, always_split=True
+    )
     return written[0]
 
 

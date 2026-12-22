@@ -131,6 +131,7 @@ _TOOL_COMMANDS = {
     "yara": ("yara", "yara.exe", "yara"),
 }
 _TOOL_TIMEOUT_SECONDS = 180
+_CAPA_TIMEOUT_SECONDS = 600
 HASH_BASELINE_FORMAT = "static-triage-hash-baseline"
 HASH_BASELINE_VERSION = 4
 HASH_BASELINE_SUPPORTED_VERSIONS = {1, 2, 3, HASH_BASELINE_VERSION}
@@ -289,6 +290,7 @@ def discover_tool_executables(
     managed_candidates = {
         "capa": (_BASE_DIR / "managed_tools" / "capa" / "capa.exe",),
         "floss": (
+            _BASE_DIR / "managed_tools" / "floss_venv" / "Scripts" / "floss.exe",
             _BASE_DIR / "managed_tools" / "floss_venv" / "Scripts" / "python.exe",
             _BASE_DIR / "managed_tools" / "floss" / "floss.exe",
         ),
@@ -385,11 +387,12 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
 def _run_subprocess_cancellable(
     args: list[str],
     *,
-    timeout: int,
+    timeout: int | None,
     cwd: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[int | None, str, str, str]:
     """Run subprocess with optional cancellation via Popen."""
+    effective_timeout = None if (timeout is None or timeout <= 0) else timeout
     if cancel_event is None:
         try:
             proc = subprocess.run(
@@ -398,7 +401,7 @@ def _run_subprocess_cancellable(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
+                timeout=effective_timeout,
                 cwd=cwd,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -430,10 +433,12 @@ def _run_subprocess_cancellable(
     except OSError as exc:
         return None, "", str(exc), "error"
 
-    deadline = time.monotonic() + timeout
+    deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
     while True:
-        remaining = deadline - time.monotonic()
-        if (cancel_event is not None and cancel_event.is_set()) or remaining <= 0:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            remaining is not None and remaining <= 0
+        ):
             reason = "cancelled" if (cancel_event is not None and cancel_event.is_set()) else "timeout"
             _terminate_process_tree(proc)
             try:
@@ -451,7 +456,8 @@ def _run_subprocess_cancellable(
                             pass
             return None, "", "", reason
         try:
-            stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+            step_timeout = 0.1 if remaining is None else min(0.1, remaining)
+            stdout, stderr = proc.communicate(timeout=step_timeout)
             return proc.returncode, stdout or "", stderr or "", ""
         except subprocess.TimeoutExpired:
             continue
@@ -463,6 +469,7 @@ def _execute_extension_tool(
     executable_path: str,
     yara_rules_path: str,
     cancel_event: threading.Event | None = None,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     if name not in _TOOL_COMMANDS:
         raise ValueError(f"Unknown analysis tool: {name}")
@@ -521,9 +528,15 @@ def _execute_extension_tool(
         result["summary"] = "Cancelled by user."
         return result
 
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        tool_timeout: int | None = None
+    elif timeout_seconds is not None and timeout_seconds >= 1:
+        tool_timeout = int(timeout_seconds)
+    else:
+        tool_timeout = _CAPA_TIMEOUT_SECONDS if name == "capa" else _TOOL_TIMEOUT_SECONDS
     returncode, raw_stdout, raw_stderr, err_kind = _run_subprocess_cancellable(
         args,
-        timeout=_TOOL_TIMEOUT_SECONDS,
+        timeout=tool_timeout,
         cwd=str(rules_dir.resolve()) if name == "yara" and rules_dir is not None else None,
         cancel_event=cancel_event,
     )
@@ -533,7 +546,7 @@ def _execute_extension_tool(
         return result
     if err_kind == "timeout":
         result["status"] = "timeout"
-        result["summary"] = f"Analysis exceeded {_TOOL_TIMEOUT_SECONDS} seconds."
+        result["summary"] = f"Analysis exceeded {tool_timeout} seconds."
         if raw_stderr.strip():
             result["stderr"] = raw_stderr.strip()
         return result
@@ -591,14 +604,15 @@ def _run_extension_tool(
     executable_path: str,
     yara_rules_path: str,
     cancel_event: threading.Event | None = None,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    if cancel_event is None:
-        result = _execute_extension_tool(name, target, executable_path, yara_rules_path)
-    else:
-        result = _execute_extension_tool(
-            name, target, executable_path, yara_rules_path, cancel_event=cancel_event
-        )
+    kwargs: dict[str, Any] = {}
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    if timeout_seconds is not None:
+        kwargs["timeout_seconds"] = timeout_seconds
+    result = _execute_extension_tool(name, target, executable_path, yara_rules_path, **kwargs)
     result["duration_seconds"] = round(time.perf_counter() - started, 3)
     return result
 
@@ -610,6 +624,8 @@ def run_extension_tools(
     yara_rules_path: str,
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
+    capa_timeout_seconds: int | None = None,
+    tool_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Run selected static-analysis CLIs sequentially and retain structured results."""
     if not target.is_file():
@@ -633,21 +649,19 @@ def run_extension_tools(
             continue
         if progress_callback:
             progress_callback(name, index, len(selected_tools))
-        if cancel_event is None:
-            results[name] = _run_extension_tool(
-                name,
-                target,
-                executable_paths.get(name, ""),
-                yara_rules_path,
-            )
-        else:
-            results[name] = _run_extension_tool(
-                name,
-                target,
-                executable_paths.get(name, ""),
-                yara_rules_path,
-                cancel_event=cancel_event,
-            )
+        override_timeout = capa_timeout_seconds if name == "capa" else tool_timeout_seconds
+        tool_kwargs: dict[str, Any] = {}
+        if cancel_event is not None:
+            tool_kwargs["cancel_event"] = cancel_event
+        if override_timeout is not None:
+            tool_kwargs["timeout_seconds"] = override_timeout
+        results[name] = _run_extension_tool(
+            name,
+            target,
+            executable_paths.get(name, ""),
+            yara_rules_path,
+            **tool_kwargs,
+        )
     return {"file": str(target), "tools": results}
 
 
@@ -1021,6 +1035,8 @@ def run_selected_pipeline(
     cancel_event: threading.Event | None = None,
     use_safe_copy: bool = True,
     max_analysis_bytes: int | None = None,
+    capa_timeout_seconds: int | None = None,
+    tool_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Run enabled tools from the 5-tool pipeline in fixed order, recording skipped/cancelled stages."""
     analysis_limit = _static_analysis_limit(max_analysis_bytes)
@@ -1355,6 +1371,11 @@ def run_selected_pipeline(
                 name for name in ("yara",) if name in runnable_ext_enabled
             ]
             ext_tools: dict[str, Any] = {}
+            ext_kwargs: dict[str, Any] = {}
+            if capa_timeout_seconds is not None:
+                ext_kwargs["capa_timeout_seconds"] = capa_timeout_seconds
+            if tool_timeout_seconds is not None:
+                ext_kwargs["tool_timeout_seconds"] = tool_timeout_seconds
             if pe_ext:
                 ext_tools.update(
                     run_extension_tools(
@@ -1364,6 +1385,7 @@ def run_selected_pipeline(
                         yara_rules_path,
                         progress_callback=_report_ext,
                         cancel_event=cancel_event,
+                        **ext_kwargs,
                     )["tools"]
                 )
             if orig_ext:
@@ -1375,6 +1397,7 @@ def run_selected_pipeline(
                         yara_rules_path,
                         progress_callback=_report_ext,
                         cancel_event=cancel_event,
+                        **ext_kwargs,
                     )["tools"]
                 )
         else:
@@ -2091,7 +2114,11 @@ def build_developer_release_checklist(
 
 
 def format_extension_tool_display(
-    name: str, tool_result: dict[str, Any], *, lang: str = "ko"
+    name: str,
+    tool_result: dict[str, Any],
+    *,
+    lang: str = "ko",
+    raw_json_max_bytes: int | None = None,
 ) -> str:
     """Format an extension tool tab with a human-readable summary above raw JSON."""
     is_ko = lang == "ko"
@@ -2191,7 +2218,19 @@ def format_extension_tool_display(
                 lines.append(f"  - {m}")
 
     lines.append("\n=== 원본 JSON ===" if is_ko else "\n=== Raw JSON ===")
-    lines.append(json.dumps(tool_result, ensure_ascii=False, indent=2))
+    raw_json = json.dumps(tool_result, ensure_ascii=False, indent=2)
+    if raw_json_max_bytes is not None and len(raw_json.encode("utf-8")) > raw_json_max_bytes:
+        compact_result = summarize_tool_for_llm(name, tool_result)
+        raw_kb = len(raw_json.encode("utf-8")) / 1024
+        notice = (
+            f"[웹 열람 최적화를 위해 대용량 원본 JSON({raw_kb:.1f} KiB)을 요약본으로 대체했습니다. 전체 원본은 '저장 → JSON'을 이용하세요.]"
+            if is_ko
+            else f"[Large raw JSON ({raw_kb:.1f} KiB) replaced with compact summary for fast web viewing. Use 'Save -> JSON' for full raw output.]"
+        )
+        lines.append(notice)
+        lines.append(json.dumps(compact_result, ensure_ascii=False, indent=2))
+    else:
+        lines.append(raw_json)
     return "\n".join(lines)
 
 
@@ -4340,6 +4379,12 @@ def render_markdown_report(
                 lines.append(f"- **Summary**: {tool_result['summary']}")
             fence = "```"
             serialized = json.dumps(tool_result, ensure_ascii=False, indent=2)
+            if len(serialized.encode("utf-8")) > 64 * 1024:
+                serialized = json.dumps(
+                    summarize_tool_for_llm(name, tool_result),
+                    ensure_ascii=False,
+                    indent=2,
+                )
             while fence in serialized:
                 fence += "`"
             lines.extend((f"{fence}json", serialized, fence, ""))
@@ -4628,12 +4673,19 @@ def render_html_report(
             if isinstance(res, dict):
                 tools_blocks.append(
                     f"<h3>{esc(name.upper())}</h3>"
-                    f"<pre>{esc(format_extension_tool_display(name, res, lang=lang))}</pre>"
+                    f"<pre>{esc(format_extension_tool_display(name, res, lang=lang, raw_json_max_bytes=64 * 1024))}</pre>"
                 )
         tools_hdr = "도구별 상세 결과" if is_ko else "Tool Details"
         raw_hdr = "상세 JSON" if is_ko else "Raw JSON"
         tools_html = f"<h2>{tools_hdr}</h2>{''.join(tools_blocks)}" if tools_blocks else ""
-        raw_html = f"<h2>{raw_hdr}</h2><pre>{esc(json.dumps(report, ensure_ascii=False, indent=2))}</pre>"
+        raw_report_json = json.dumps(report, ensure_ascii=False, indent=2)
+        if len(raw_report_json.encode("utf-8")) > 64 * 1024:
+            raw_report_json = json.dumps(
+                build_llm_triage_payload(report, unlimited=False),
+                ensure_ascii=False,
+                indent=2,
+            )
+        raw_html = f"<h2>{raw_hdr}</h2><pre>{esc(raw_report_json)}</pre>"
         body = f"{guidance_block}{pipeline_html}{ai_block}{tools_html}{raw_html}"
 
     markup = _html_shell(title, meta, body, lang=lang)
@@ -4651,6 +4703,7 @@ def export_html_bundle(
     lang: str = "ko",
     max_bytes: int = HTML_SPLIT_MAX_BYTES,
     max_folder_items: int = HTML_SPLIT_MAX_ITEMS,
+    always_split: bool = False,
 ) -> list[Path]:
     """Export HTML report, automatically splitting large reports into linked part files."""
     esc = html.escape
@@ -4660,7 +4713,7 @@ def export_html_bundle(
         raise ValueError("HTML UTF-8 검증에 실패했습니다.")
 
     folder_items = (report.get("app_items") or report.get("items", [])) if "items" in report else []
-    needs_split = len(single_bytes) > max_bytes or len(folder_items) > max_folder_items
+    needs_split = always_split or len(single_bytes) > max_bytes or len(folder_items) > max_folder_items
     if not needs_split:
         write_atomic_bytes(target, single_bytes)
         return [target]
@@ -4732,7 +4785,9 @@ def export_html_bundle(
         for name, res in (report.get("tools") or {}).items():
             if isinstance(res, dict):
                 tool_anchored, tool_lines = add_line_anchors(
-                    format_extension_tool_display(name, res, lang=lang)
+                    format_extension_tool_display(
+                        name, res, lang=lang, raw_json_max_bytes=64 * 1024
+                    )
                 )
                 parts.append((
                     f"{name.upper()} 상세 결과" if lang == "ko" else f"{name.upper()} Details",
@@ -4913,11 +4968,12 @@ def query_folder_audit_llm(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    effective_timeout = None if timeout <= 0 else (max(timeout, 300) if unlimited else timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         return f"[LLM 응답 파싱 실패: {exc}]"
@@ -4961,11 +5017,12 @@ def query_local_llm(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    effective_timeout = None if timeout <= 0 else (max(timeout, 300) if unlimited else timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         return f"[LLM 응답 파싱 실패: {exc}]"
@@ -5221,11 +5278,12 @@ def query_pc_audit_llm(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    effective_timeout = None if timeout <= 0 else (max(timeout, 300) if unlimited else timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         return f"[LLM 응답 파싱 실패: {exc}]"

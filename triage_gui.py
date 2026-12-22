@@ -122,15 +122,34 @@ _LOG = _setup_logging()
 
 
 class TriageApp:
+    _LOW_SPEC_CAPA_TIMEOUT_SECONDS = 180
+    _LOW_SPEC_TOOL_TIMEOUT_SECONDS = 180
+    _LOW_SPEC_LLM_TIMEOUT_SECONDS = 120
+    _LOW_SPEC_LIMIT_MIB = STATIC_ANALYSIS_MAX_BYTES // (1024 * 1024)
+    _LOW_SPEC_TOOLS = frozenset({"decepticon", "rea"})
+
     def __init__(self, root: tk.Tk, initial_file: str = "") -> None:
         self.root = root
         saved = load_settings()
         self.lang = saved.get("lang", "ko")
-        saved_limit = saved.get("decepticon_limit_mib", STATIC_ANALYSIS_MAX_BYTES // (1024 * 1024))
-        invalid_limit = isinstance(saved_limit, bool) or not isinstance(saved_limit, int) or saved_limit < 1
+        saved_limit = saved.get("decepticon_limit_mib", self._LOW_SPEC_LIMIT_MIB)
+        invalid_limit = isinstance(saved_limit, bool) or not isinstance(saved_limit, int) or saved_limit < 0
         self._static_analysis_limit_mib = (
-            STATIC_ANALYSIS_MAX_BYTES // (1024 * 1024) if invalid_limit else saved_limit
+            self._LOW_SPEC_LIMIT_MIB if invalid_limit else saved_limit
         )
+        self._capa_timeout_seconds = self._parse_non_negative_int(
+            saved.get("capa_timeout_seconds"), self._LOW_SPEC_CAPA_TIMEOUT_SECONDS
+        )
+        self._tool_timeout_seconds = self._parse_non_negative_int(
+            saved.get("tool_timeout_seconds"), self._LOW_SPEC_TOOL_TIMEOUT_SECONDS
+        )
+        self._llm_timeout_seconds = self._parse_non_negative_int(
+            saved.get("llm_timeout_seconds"), self._LOW_SPEC_LLM_TIMEOUT_SECONDS
+        )
+        self.capa_timeout_var = tk.StringVar(value=str(self._capa_timeout_seconds))
+        self.tool_timeout_var = tk.StringVar(value=str(self._tool_timeout_seconds))
+        self.llm_timeout_var = tk.StringVar(value=str(self._llm_timeout_seconds))
+        self.static_limit_var = tk.StringVar(value=str(self._static_analysis_limit_mib))
         self.tool_path_vars = {
             name: tk.StringVar(value=saved.get(f"{name}_path", ""))
             for name in ("capa", "floss", "yara")
@@ -141,7 +160,9 @@ class TriageApp:
         if not isinstance(saved_enabled, dict):
             saved_enabled = {}
         self.tool_enabled_vars = {
-            name: tk.BooleanVar(value=bool(saved_enabled.get(name, True)))
+            name: tk.BooleanVar(
+                value=bool(saved_enabled.get(name, name in self._LOW_SPEC_TOOLS))
+            )
             for name in ALL_PIPELINE_TOOLS
         }
         self.tool_repo_dirs: dict[str, str] = {}
@@ -202,6 +223,7 @@ class TriageApp:
         self._watch_seen: set[str] = set()
         self._llm_ok = False
         self._llm_count = 0
+        self._model_menu_loading = False
         self._active_nav = "file"
         self._nav_buttons: dict[str, RoundedButton] = {}
         self._sub_panels: dict[str, tk.Frame] = {}
@@ -287,6 +309,25 @@ class TriageApp:
             event.set()
             self.status_var.set(self._t("st_closing_hash"))
 
+    @staticmethod
+    def _parse_non_negative_int(value: object, default: int) -> int:
+        if isinstance(value, bool):
+            return default
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= 0 else default
+
+    def _effective_analysis_limit_bytes(self) -> int:
+        if self._static_analysis_limit_mib <= 0:
+            return 100 * 1024 * 1024 * 1024
+        return self._static_analysis_limit_mib * 1024 * 1024
+
+    def _format_static_limit_label(self) -> str:
+        size = "∞" if self._static_analysis_limit_mib <= 0 else str(self._static_analysis_limit_mib)
+        return self._t("static_limit_button").format(size=size)
+
     def _tool_settings(self) -> dict[str, object]:
         settings: dict[str, object] = {
             "capa_path": self.tool_path_vars["capa"].get().strip(),
@@ -298,6 +339,18 @@ class TriageApp:
             "llm_model": self.model_var.get().strip(),
             "llm_unlimited": bool(self.llm_unlimited_var.get()),
             "decepticon_limit_mib": self._static_analysis_limit_mib,
+            "capa_timeout_seconds": TriageApp._parse_non_negative_int(
+                getattr(self, "_capa_timeout_seconds", TriageApp._LOW_SPEC_CAPA_TIMEOUT_SECONDS),
+                TriageApp._LOW_SPEC_CAPA_TIMEOUT_SECONDS,
+            ),
+            "tool_timeout_seconds": TriageApp._parse_non_negative_int(
+                getattr(self, "_tool_timeout_seconds", TriageApp._LOW_SPEC_TOOL_TIMEOUT_SECONDS),
+                TriageApp._LOW_SPEC_TOOL_TIMEOUT_SECONDS,
+            ),
+            "llm_timeout_seconds": TriageApp._parse_non_negative_int(
+                getattr(self, "_llm_timeout_seconds", TriageApp._LOW_SPEC_LLM_TIMEOUT_SECONDS),
+                TriageApp._LOW_SPEC_LLM_TIMEOUT_SECONDS,
+            ),
             "tool_enabled": {
                 name: bool(var.get()) for name, var in self.tool_enabled_vars.items()
             },
@@ -391,7 +444,7 @@ class TriageApp:
         self.btn_theme.pack(side="right", padx=2)
         self._buttons_by_parent.append((self.btn_theme, "panel"))
 
-        self.btn_lang = RoundedButton(header, "", self._show_lang_menu, width=86, parent_bg=t["panel"])
+        self.btn_lang = RoundedButton(header, "", self._show_lang_menu, width=94, parent_bg=t["panel"])
         self.btn_lang.pack(side="right", padx=(12, 2))
         self._buttons_by_parent.append((self.btn_lang, "panel"))
 
@@ -658,15 +711,79 @@ class TriageApp:
         self.btn_stop_tools.set_enabled(False)
         self._buttons_by_parent.append((self.btn_stop_tools, "card"))
 
+        tool_settings_row = tk.Frame(p_tools, bg=t["card"])
+        tool_settings_row.pack(fill="x", pady=(6, 0))
+        self._panel_widgets.append((tool_settings_row, "card"))
+
+        self.tool_setting_labels: dict[str, tk.Label] = {}
+        for key, var in (
+            ("capa_timeout", self.capa_timeout_var),
+            ("other_timeout", self.tool_timeout_var),
+            ("llm_timeout", self.llm_timeout_var),
+            ("limit_mib", self.static_limit_var),
+        ):
+            lbl = tk.Label(
+                tool_settings_row, text="", bg=t["card"], fg=t["muted"], font=FONT_BOLD, anchor="w"
+            )
+            lbl.pack(side="left", padx=(0, 4))
+            self._labels_fg.append((lbl, "card", "muted"))
+            self.tool_setting_labels[key] = lbl
+            ent = tk.Entry(
+                tool_settings_row,
+                textvariable=var,
+                width=6,
+                bg=t["input"],
+                fg=t["fg"],
+                insertbackground=t["fg"],
+                relief="flat",
+                font=FONT_MONO,
+                justify="right",
+            )
+            ent.pack(side="left", padx=(0, 10), ipady=3)
+            self._entries.append(ent)
+
+        self.btn_apply_settings = RoundedButton(
+            tool_settings_row,
+            "",
+            self._apply_control_panel_settings,
+            width=82,
+            height=26,
+            parent_bg=t["card"],
+        )
+        self.btn_apply_settings.pack(side="left", padx=(0, 6))
+        self._buttons_by_parent.append((self.btn_apply_settings, "card"))
+
+        self.btn_reset_settings = RoundedButton(
+            tool_settings_row,
+            "",
+            self._restore_low_spec_defaults,
+            width=116,
+            height=26,
+            parent_bg=t["card"],
+        )
+        self.btn_reset_settings.pack(side="left", padx=(0, 6))
+        self._buttons_by_parent.append((self.btn_reset_settings, "card"))
+
+        self.btn_no_limits = RoundedButton(
+            tool_settings_row,
+            "",
+            self._enable_no_limits,
+            width=112,
+            height=26,
+            parent_bg=t["card"],
+        )
+        self.btn_no_limits.pack(side="left")
+        self._buttons_by_parent.append((self.btn_no_limits, "card"))
+
         self.lbl_readiness = tk.Label(
-            tool_actions,
+            p_tools,
             textvariable=self.tool_readiness_var,
             bg=t["card"],
             fg=t["muted"],
             font=FONT_UI,
-            anchor="e",
+            anchor="w",
         )
-        self.lbl_readiness.pack(side="right", padx=(8, 0))
+        self.lbl_readiness.pack(fill="x", pady=(4, 0))
         self._labels_fg.append((self.lbl_readiness, "card", "muted"))
 
         self.tool_paths_frame = tk.Frame(p_tools, bg=t["card"])
@@ -879,6 +996,13 @@ class TriageApp:
         self.btn_web_view.pack(side="right")
         self._buttons_by_parent.append((self.btn_web_view, "panel"))
 
+        self.btn_reanalyze_ai = RoundedButton(
+            search_bar, "", self.reanalyze_ai_only, accent=True, width=136, height=24, parent_bg=t["panel"]
+        )
+        self.btn_reanalyze_ai.pack(side="right", padx=(0, 6))
+        self.btn_reanalyze_ai.set_enabled(False)
+        self._buttons_by_parent.append((self.btn_reanalyze_ai, "panel"))
+
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_result_tab_changed())
@@ -907,9 +1031,9 @@ class TriageApp:
         self.txt_pc = self._make_text_tab(self.notebook, "tab_pc", FONT_MONO)
         self.txt_json = self._make_text_tab(self.notebook, "tab_json", FONT_MONO)
 
-        # 6) 하단 상태바
+        # 6) 하단 상태바 (notebook보다 먼저 pack 우선순위를 배정해 초기 실행 시 가려지지 않도록 고정)
         status_bar = tk.Frame(self.root, bg=t["panel"], padx=10, pady=5)
-        status_bar.pack(fill="x", side="bottom")
+        status_bar.pack(fill="x", side="bottom", before=self.notebook)
         self._panel_widgets.append((status_bar, "panel"))
         lbl_status = tk.Label(
             status_bar, textvariable=self.status_var, bg=t["panel"], fg=t["muted"], font=FONT_UI, anchor="w"
@@ -1248,13 +1372,10 @@ class TriageApp:
         )
         self._restore_help()
         self._hover_help.refresh_language()
-        self.btn_static_limit.set_text(
-            self._t("static_limit_button").format(size=self._static_analysis_limit_mib)
-        )
+        self.btn_static_limit.set_text(self._format_static_limit_label())
         self.btn_fs.set_text(self._t("btn_fs"))
         self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
-        lang_label = dict(SUPPORTED_LANGUAGES).get(lang_code, lang_code)
-        self.btn_lang.set_text(f"{lang_label} ▾")
+        self.btn_lang.set_text("Language ▾")
 
         self.lbl_target.configure(text=self._t("lbl_target"))
         self.btn_browse.set_text(self._t("btn_browse"))
@@ -1280,6 +1401,11 @@ class TriageApp:
             check.configure(text=self._t(f"tool_{name}"))
         self.btn_run_tools.set_text(self._t("tool_run_selected"))
         self.btn_detect_tools.set_text(self._t("tool_detect"))
+        for key, label in self.tool_setting_labels.items():
+            label.configure(text=self._t(f"tool_{key}"))
+        self.btn_apply_settings.set_text(self._t("tool_apply_settings"))
+        self.btn_reset_settings.set_text(self._t("tool_reset_low_spec"))
+        self.btn_no_limits.set_text(self._t("tool_no_limits"))
         for key, label in self.tool_path_labels.items():
             if key == "yara_rules":
                 tkey = "tool_rules_dir"
@@ -1298,6 +1424,7 @@ class TriageApp:
         self.btn_search_prev.set_text(self._t("btn_prev"))
         self.btn_search_next.set_text(self._t("btn_next"))
         self.btn_web_view.set_text(self._t("btn_web_view"))
+        self.btn_reanalyze_ai.set_text(self._t("btn_reanalyze_ai"))
 
         tab_keys = ("tab_ai", "tab_static", "tab_rea", "tab_tools", "tab_folder", "tab_pc", "tab_json")
         for idx, tkey in enumerate(tab_keys):
@@ -1524,11 +1651,113 @@ class TriageApp:
         if value is None:
             return
         self._static_analysis_limit_mib = value
+        self.static_limit_var.set(str(value))
         self.btn_static_limit.set_text(self._t("static_limit_button").format(size=value))
         self._persist_settings()
         self.status_var.set(self._t("static_limit_saved").format(size=value))
 
+    def _apply_control_panel_settings(self, *, silent: bool = False) -> bool:
+        parsed_values: list[int] = []
+        for var in (
+            self.capa_timeout_var,
+            self.tool_timeout_var,
+            self.llm_timeout_var,
+            self.static_limit_var,
+        ):
+            raw = var.get().strip()
+            try:
+                num = int(raw)
+            except ValueError:
+                num = -1
+            if num < 0:
+                if not silent:
+                    messagebox.showwarning(
+                        self._t("tool_title"),
+                        self._t("tool_settings_invalid"),
+                        parent=self.root,
+                    )
+                return False
+            parsed_values.append(num)
+
+        capa_s, tool_s, llm_s, limit_mib = parsed_values
+        self._capa_timeout_seconds = capa_s
+        self._tool_timeout_seconds = tool_s
+        self._llm_timeout_seconds = llm_s
+        self._static_analysis_limit_mib = limit_mib
+        self.btn_static_limit.set_text(self._format_static_limit_label())
+        self._persist_settings()
+        if not silent:
+            self.status_var.set(
+                self._t("tool_settings_applied").format(
+                    capa=capa_s,
+                    tool=tool_s,
+                    llm=llm_s,
+                    limit=limit_mib,
+                )
+            )
+        return True
+
+    def _restore_low_spec_defaults(self) -> None:
+        self.capa_timeout_var.set(str(self._LOW_SPEC_CAPA_TIMEOUT_SECONDS))
+        self.tool_timeout_var.set(str(self._LOW_SPEC_TOOL_TIMEOUT_SECONDS))
+        self.llm_timeout_var.set(str(self._LOW_SPEC_LLM_TIMEOUT_SECONDS))
+        self.static_limit_var.set(str(self._LOW_SPEC_LIMIT_MIB))
+        self.llm_unlimited_var.set(False)
+        for name, var in self.tool_enabled_vars.items():
+            var.set(name in self._LOW_SPEC_TOOLS)
+        self._update_pipeline_action_labels()
+        self._apply_control_panel_settings(silent=True)
+        self.status_var.set(
+            self._t("tool_settings_reset").format(
+                capa=self._LOW_SPEC_CAPA_TIMEOUT_SECONDS,
+                tool=self._LOW_SPEC_TOOL_TIMEOUT_SECONDS,
+                llm=self._LOW_SPEC_LLM_TIMEOUT_SECONDS,
+                limit=self._LOW_SPEC_LIMIT_MIB,
+            )
+        )
+
+    def _enable_no_limits(self) -> None:
+        self.capa_timeout_var.set("0")
+        self.tool_timeout_var.set("0")
+        self.llm_timeout_var.set("0")
+        self.static_limit_var.set("0")
+        self.llm_unlimited_var.set(True)
+        for var in self.tool_enabled_vars.values():
+            var.set(True)
+        self._update_pipeline_action_labels()
+        self._apply_control_panel_settings(silent=True)
+        self.status_var.set(self._t("tool_settings_no_limits"))
+
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        try:
+            self.root.after(0, callback)
+        except (RuntimeError, tk.TclError):
+            pass
+
     def _show_model_menu(self) -> None:
+        url = self.llm_url_var.get().strip()
+        if not url:
+            self._open_model_popup()
+            return
+        if self._model_menu_loading:
+            return
+        self._model_menu_loading = True
+        self.btn_model.set_enabled(False)
+
+        def _worker() -> None:
+            ok, models = fetch_llm_models(url, timeout=2)
+
+            def _finish() -> None:
+                self._model_menu_loading = False
+                self.btn_model.set_enabled(True)
+                self._update_llm_badge(ok, models)
+                self._open_model_popup()
+
+            self._safe_after(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_model_popup(self) -> None:
         t = self.colors
         menu = tk.Menu(
             self.root,
@@ -1765,6 +1994,8 @@ class TriageApp:
         report = self._last_report
         lang = self.lang
         unlimited = bool(self.llm_unlimited_var.get())
+        self._apply_control_panel_settings(silent=True)
+        llm_timeout = self._llm_timeout_seconds
         self._set_busy(True)
         self.status_var.set(self._t("st_reanalyze").format(model=model))
 
@@ -1775,6 +2006,7 @@ class TriageApp:
                         report,
                         base_url=llm_url,
                         model=model,
+                        timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
                     )
@@ -1783,6 +2015,7 @@ class TriageApp:
                         report,
                         base_url=llm_url,
                         model=model,
+                        timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
                     )
@@ -1791,12 +2024,13 @@ class TriageApp:
                         report,
                         base_url=llm_url,
                         model=model,
+                        timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
                     )
-                self.root.after(0, lambda t=ai_text: self._apply_ai_reanalysis(t))
+                self._safe_after(lambda t=ai_text: self._apply_ai_reanalysis(t))
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda e=exc: self._on_error(str(e)))
+                self._safe_after(lambda e=exc: self._on_error(str(e)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1928,7 +2162,7 @@ class TriageApp:
 
         def _worker() -> None:
             ok, models = fetch_llm_models(url, timeout=3)
-            self.root.after(0, lambda: self._update_llm_badge(ok, models))
+            self._safe_after(lambda: self._update_llm_badge(ok, models))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1939,18 +2173,23 @@ class TriageApp:
         self._llm_ok = ok
         t = self.colors
         if ok:
-            if models:
+            if models is not None:
                 self._available_models = list(models)
-                current = self.model_var.get().strip()
-                if not current:
-                    self.model_var.set(models[0])
-                    self._persist_settings()
-                self._llm_count = len(models)
+                if models:
+                    current = self.model_var.get().strip()
+                    if not current or (len(models) == 1 and current not in models):
+                        self.model_var.set(models[0])
+                        self._persist_settings()
+                    self._llm_count = len(models)
+                else:
+                    self._llm_count = 0
             elif count:
                 self._llm_count = count
             suffix = f" ({self._llm_count})" if self._llm_count else ""
             self.llm_badge.configure(text=f"{self._t('llm_ok')}{suffix}", bg=t["success"], fg="#ffffff")
         else:
+            if models is not None:
+                self._available_models = []
             self._llm_count = 0
             self.llm_badge.configure(text=self._t("llm_fail"), bg=t["warn"], fg="#ffffff")
 
@@ -1965,6 +2204,8 @@ class TriageApp:
             self.btn_ws_copy.set_enabled(not busy)
         if hasattr(self, "btn_static_limit"):
             self.btn_static_limit.set_enabled(not busy)
+        if hasattr(self, "btn_reanalyze_ai"):
+            self.btn_reanalyze_ai.set_enabled((not busy) and bool(self._last_report))
         if hasattr(self, "btn_stop"):
             self.btn_stop.set_enabled(busy and cancellable)
         if hasattr(self, "btn_stop_tools"):
@@ -1972,6 +2213,12 @@ class TriageApp:
         if hasattr(self, "btn_run_tools"):
             self.btn_run_tools.set_enabled(not busy)
             self.btn_detect_tools.set_enabled(not busy)
+            if hasattr(self, "btn_apply_settings"):
+                self.btn_apply_settings.set_enabled(not busy)
+            if hasattr(self, "btn_reset_settings"):
+                self.btn_reset_settings.set_enabled(not busy)
+            if hasattr(self, "btn_no_limits"):
+                self.btn_no_limits.set_enabled(not busy)
             for button in self.tool_path_buttons.values():
                 button.set_enabled(not busy)
             for entry in self.tool_path_entries.values():
@@ -1992,7 +2239,7 @@ class TriageApp:
         model = self.model_var.get().strip()
         lang = self.lang
         unlimited = bool(self.llm_unlimited_var.get())
-        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+        analysis_limit = self._effective_analysis_limit_bytes()
 
         def _worker() -> None:
             try:
@@ -2008,6 +2255,7 @@ class TriageApp:
                         pc_audit,
                         base_url=llm_url,
                         model=model,
+                        timeout=self._llm_timeout_seconds,
                         lang=lang,
                         unlimited=unlimited,
                     )
@@ -2404,7 +2652,7 @@ class TriageApp:
 
         self._set_busy(True, cancellable=False)
         self.status_var.set(self._t("st_baseline_saving"))
-        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+        analysis_limit = self._effective_analysis_limit_bytes()
 
         def _worker() -> None:
             try:
@@ -2535,7 +2783,7 @@ class TriageApp:
         unlimited = bool(self.llm_unlimited_var.get())
         respect_gi = self.respect_gitignore_var.get()
         source_only = self.source_only_var.get()
-        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+        analysis_limit = self._effective_analysis_limit_bytes()
 
         def _worker() -> None:
             try:
@@ -2558,6 +2806,7 @@ class TriageApp:
                         audit,
                         base_url=llm_url,
                         model=model,
+                        timeout=self._llm_timeout_seconds,
                         lang=lang,
                         unlimited=unlimited,
                     )
@@ -3327,7 +3576,7 @@ class TriageApp:
         self.status_var.set(self._t("st_hash_hist").format(target=target))
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
-        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+        analysis_limit = self._effective_analysis_limit_bytes()
 
         def _worker() -> None:
             try:
@@ -3423,7 +3672,11 @@ class TriageApp:
             name: variable.get().strip() for name, variable in self.tool_path_vars.items()
         }
         yara_rules_path = self.yara_rules_path_var.get().strip()
-        analysis_limit = self._static_analysis_limit_mib * 1024 * 1024
+        self._apply_control_panel_settings(silent=True)
+        analysis_limit = self._effective_analysis_limit_bytes()
+        capa_timeout = self._capa_timeout_seconds
+        tool_timeout = self._tool_timeout_seconds
+        llm_timeout = self._llm_timeout_seconds
         self._persist_settings()
 
         def _progress(name: str, index: int, total: int) -> None:
@@ -3446,6 +3699,8 @@ class TriageApp:
                     progress_callback=_progress,
                     cancel_event=cancel_event,
                     max_analysis_bytes=analysis_limit,
+                    capa_timeout_seconds=capa_timeout,
+                    tool_timeout_seconds=tool_timeout,
                 )
                 report = analysis["report"]
                 rea_data = analysis["rea"]
@@ -3464,6 +3719,7 @@ class TriageApp:
                         report,
                         base_url=llm_url,
                         model=model,
+                        timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
                     )
@@ -3585,6 +3841,17 @@ class TriageApp:
         overall, trusted = self._render_summary_cards(report)
         sev = overall["severity"]
         _LOG.info("File analyzed: %s (severity=%s, trusted=%s)", report.get("file"), sev, trusted)
+        for tool_name, tool_res in (report.get("tools") or {}).items():
+            if isinstance(tool_res, dict) and tool_res.get("status") in {"timeout", "error", "not_configured"}:
+                _LOG.warning(
+                    "Tool issue [%s] on %s: status=%s, summary=%s",
+                    tool_name,
+                    report.get("file"),
+                    tool_res.get("status"),
+                    str(tool_res.get("summary") or "").splitlines()[0] if tool_res.get("summary") else "",
+                )
+        if ai_text and ai_text.startswith("[LLM "):
+            _LOG.warning("LLM issue on %s: %s", report.get("file"), ai_text.splitlines()[0])
 
         self._set_lazy_generated(
             self.txt_ai,
@@ -3897,7 +4164,11 @@ class TriageApp:
         try:
             if ext == ".html":
                 written = export_html_bundle(
-                    out, self._last_report, self._last_ai_text, lang=self.lang
+                    out,
+                    self._last_report,
+                    self._last_ai_text,
+                    lang=self.lang,
+                    always_split=True,
                 )
                 if len(written) > 1:
                     self.status_var.set(
@@ -3964,7 +4235,17 @@ class TriageApp:
                     )
                     if self._last_report.get("tools"):
                         text += "\n[도구별 결과]\n"
-                        text += json.dumps(self._last_report["tools"], ensure_ascii=False, indent=2)
+                        for t_name, t_res in self._last_report["tools"].items():
+                            if isinstance(t_res, dict):
+                                text += (
+                                    format_extension_tool_display(
+                                        t_name,
+                                        t_res,
+                                        lang=self.lang,
+                                        raw_json_max_bytes=64 * 1024,
+                                    )
+                                    + "\n\n"
+                                )
                     if self._last_report.get("pipeline"):
                         text += "\n\n[분석 파이프라인 실행 경과]\n"
                         text += json.dumps(self._last_report["pipeline"], ensure_ascii=False, indent=2)
@@ -4033,6 +4314,8 @@ class TriageApp:
         self._last_ai_notice_key = None
         self._last_rea_data = None
         self._last_folder_text = ""
+        if hasattr(self, "btn_reanalyze_ai"):
+            self.btn_reanalyze_ai.set_enabled(False)
         if hasattr(self, "_pending_tab_texts"):
             self._pending_tab_texts.clear()
         self._search_matches = []

@@ -384,6 +384,139 @@ class LazyResultTests(unittest.TestCase):
         self.assertTrue(app.help_var.get().endswith("…"))
         self.assertEqual(app.lbl_help.winfo_reqheight(), single_line_height)
 
+    def test_query_local_llm_handles_timeout_without_raising(self):
+        from local_triage import query_local_llm
+
+        with patch(
+            "local_triage.urllib.request.urlopen",
+            side_effect=TimeoutError("timed out"),
+        ) as urlopen:
+            res = query_local_llm(
+                {"file": "sample.exe", "size_bytes": 10},
+                base_url="http://127.0.0.1:8038/v1",
+                model="test-model",
+                unlimited=True,
+            )
+            self.assertIn("LLM 연결 실패", res)
+            self.assertIn("timed out", res)
+            self.assertEqual(urlopen.call_args.kwargs["timeout"], 300)
+
+    def test_control_panel_direct_settings_apply_and_persist(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        app.capa_timeout_var.set("900")
+        app.tool_timeout_var.set("240")
+        app.llm_timeout_var.set("450")
+        app.static_limit_var.set("512")
+
+        with patch("triage_gui.save_settings") as save_mock:
+            ok = app._apply_control_panel_settings()
+
+        self.assertTrue(ok)
+        self.assertEqual(app._capa_timeout_seconds, 900)
+        self.assertEqual(app._tool_timeout_seconds, 240)
+        self.assertEqual(app._llm_timeout_seconds, 450)
+        self.assertEqual(app._static_analysis_limit_mib, 512)
+        saved_payload = save_mock.call_args.args[2]
+        self.assertEqual(saved_payload["capa_timeout_seconds"], 900)
+        self.assertEqual(saved_payload["tool_timeout_seconds"], 240)
+        self.assertEqual(saved_payload["llm_timeout_seconds"], 450)
+        self.assertEqual(saved_payload["decepticon_limit_mib"], 512)
+
+        app.llm_unlimited_var.set(True)
+        with patch("triage_gui.save_settings") as reset_save_mock:
+            app._restore_low_spec_defaults()
+
+        self.assertEqual(app._capa_timeout_seconds, 180)
+        self.assertEqual(app._tool_timeout_seconds, 180)
+        self.assertEqual(app._llm_timeout_seconds, 120)
+        self.assertEqual(app._static_analysis_limit_mib, 64)
+        self.assertFalse(app.llm_unlimited_var.get())
+        self.assertEqual(app._enabled_tools_list(), ["decepticon", "rea"])
+        reset_payload = reset_save_mock.call_args.args[2]
+        self.assertEqual(reset_payload["capa_timeout_seconds"], 180)
+        self.assertEqual(reset_payload["decepticon_limit_mib"], 64)
+        self.assertEqual(
+            reset_payload["tool_enabled"],
+            {"decepticon": True, "rea": True, "capa": False, "floss": False, "yara": False},
+        )
+
+        with patch("triage_gui.save_settings") as nolimit_save_mock:
+            app._enable_no_limits()
+
+        self.assertEqual(app._capa_timeout_seconds, 0)
+        self.assertEqual(app._tool_timeout_seconds, 0)
+        self.assertEqual(app._llm_timeout_seconds, 0)
+        self.assertEqual(app._static_analysis_limit_mib, 0)
+        self.assertTrue(app.llm_unlimited_var.get())
+        self.assertEqual(app._enabled_tools_list(), ["decepticon", "rea", "capa", "floss", "yara"])
+        self.assertEqual(app._effective_analysis_limit_bytes(), 100 * 1024 * 1024 * 1024)
+        nolimit_payload = nolimit_save_mock.call_args.args[2]
+        self.assertEqual(nolimit_payload["capa_timeout_seconds"], 0)
+        self.assertEqual(nolimit_payload["llm_timeout_seconds"], 0)
+
+    def test_bottom_help_and_status_visible_on_initial_startup(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        root.update_idletasks()
+        root.update()
+        help_y = app.lbl_help.winfo_rooty()
+        help_h = app.lbl_help.winfo_height()
+        root_y = root.winfo_rooty()
+        root_h = root.winfo_height()
+        self.assertGreater(help_h, 1)
+        self.assertLessEqual(help_y + help_h, root_y + root_h + 2)
+
+    def test_control_panel_buttons_and_readiness_not_clipped_at_default_width(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        app._select_nav_tab("tools")
+        root.update_idletasks()
+        root.update()
+        row = app.btn_no_limits.master
+        self.assertGreaterEqual(app.btn_apply_settings.winfo_width(), 80)
+        self.assertGreaterEqual(app.btn_reset_settings.winfo_width(), 110)
+        self.assertGreaterEqual(app.btn_no_limits.winfo_width(), 108)
+        self.assertLessEqual(
+            app.btn_no_limits.winfo_x() + app.btn_no_limits.winfo_width(),
+            row.winfo_width() + 2,
+        )
+        self.assertGreater(app.lbl_readiness.winfo_height(), 1)
+
+    def test_reanalyze_ai_button_enables_only_when_report_exists(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        root.update()
+        self.assertFalse(app.btn_reanalyze_ai._enabled)
+
+        sample_report = {
+            "file": "sample.exe",
+            "size_bytes": 128,
+            "sha256": "a" * 64,
+            "binary": {"format": "pe", "architecture": "x64", "bitness": 64},
+            "packer": {"likely_packed": False, "max_entropy": 4.2},
+            "symbols": {"risk_score": 1, "severity": "low"},
+            "tools": {},
+            "pipeline": {"stages": [], "order": ["decepticon"]},
+        }
+        app._render_results(sample_report, None, "[static only]", record_history=False)
+        self.assertTrue(app.btn_reanalyze_ai._enabled)
+
+        app.clear_results()
+        self.assertFalse(app.btn_reanalyze_ai._enabled)
+
+    def test_language_button_always_displays_english_label(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        for lang_code in ("ko", "en", "ja", "ar"):
+            app._apply_language(lang_code, persist=False)
+            self.assertEqual(app.btn_lang._text, "Language ▾")
+
     def test_button_help_templates_cover_every_language(self):
         from i18n import SUPPORTED_LANGUAGES, button_help_text
 

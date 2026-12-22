@@ -1066,6 +1066,81 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertTrue(path.is_file())
         self.assertIn("x.exe", path.read_text(encoding="utf-8"))
 
+    def test_html_report_compacts_oversized_capa_raw_json(self) -> None:
+        huge_matches = {f"addr_{i}": {"success": True, "children": ["x" * 200]} for i in range(600)}
+        report = {
+            "file": "installer.exe",
+            "sha256": "b" * 64,
+            "tools": {
+                "capa": {
+                    "status": "ok",
+                    "duration_seconds": 12.3,
+                    "summary": "Completed; 1 capability rule(s) matched.",
+                    "output": {
+                        "rules": {
+                            "create process on Windows": {
+                                "meta": {"namespace": "host-interaction/process/create"},
+                                "matches": huge_matches,
+                            }
+                        }
+                    },
+                }
+            },
+            "pipeline": {"stages": [], "order": ["capa"]},
+        }
+        html_out = render_html_report(report, "AI summary", lang="ko")
+        self.assertIn("create process on Windows", html_out)
+        self.assertIn("웹 열람 최적화", html_out)
+        self.assertLess(len(html_out.encode("utf-8")), 100 * 1024)
+
+    def test_export_html_bundle_always_splits_even_small_reports(self) -> None:
+        report = {
+            "file": "small.exe",
+            "sha256": "c" * 64,
+            "tools": {
+                "capa": {"status": "ok", "duration_seconds": 0.1, "output": {"rules": {"r1": {}}}},
+                "yara": {"status": "ok", "duration_seconds": 0.1, "output": []},
+            },
+            "pipeline": {"stages": [], "order": ["capa", "yara"]},
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out = Path(temp_dir) / "report.html"
+            written = export_html_bundle(
+                out, report, "AI summary", lang="ko", always_split=True
+            )
+            self.assertEqual(len(written), 4)
+            self.assertEqual(written[0], out)
+            for path in written:
+                self.assertTrue(path.is_file())
+
+    def test_markdown_report_compacts_oversized_capa_raw_json(self) -> None:
+        from local_triage import render_markdown_report
+
+        huge_matches = {f"addr_{i}": {"success": True, "children": ["x" * 200]} for i in range(600)}
+        report = {
+            "file": "installer.exe",
+            "sha256": "d" * 64,
+            "tools": {
+                "capa": {
+                    "status": "ok",
+                    "duration_seconds": 5.0,
+                    "summary": "Completed; 1 capability rule(s) matched.",
+                    "output": {
+                        "rules": {
+                            "create process on Windows": {
+                                "meta": {"namespace": "host-interaction/process/create"},
+                                "matches": huge_matches,
+                            }
+                        }
+                    },
+                }
+            },
+            "pipeline": {"stages": [], "order": ["capa"]},
+        }
+        md_out = render_markdown_report(report, "AI summary", lang="ko")
+        self.assertIn("create process on Windows", md_out)
+        self.assertLess(len(md_out.encode("utf-8")), 32 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
