@@ -2713,7 +2713,7 @@ def build_actionable_guidance(
     if risk_exp["breakdown"] or overall["capa_rules"] > 0 or overall["floss_obfuscated"] > 0:
         score_text = f"{overall['risk_score']}점" if overall["risk_score"] is not None else "-"
         breakdown_str = "; ".join(
-            f"{b['label']} {b['count']}건({b['delta']:+d}: {', '.join(b['items'][:4])})"
+            f"{b['label']} {b['count']}건({b['delta']:+d}: {', '.join(b['items'][:5])})"
             for b in risk_exp["breakdown"]
         )
         detail_line = f"  → 점수 산정 근거: {breakdown_str}" if breakdown_str else ""
