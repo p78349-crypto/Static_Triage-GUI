@@ -2523,7 +2523,7 @@ def build_actionable_guidance(
         if flagged:
             non_info = [
                 it for it in items
-                if it.get("flags") not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
+                if it.get("flags") not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"], ["참고_모델_메타"])
             ]
             has_api_or_sec = any(
                 it.get("risk_score", 0) > 0
@@ -3773,6 +3773,19 @@ AUDIT_EXTENSIONS = {
 
 BINARY_EXTENSIONS = {".exe", ".dll", ".pyd", ".so", ".bin"}
 
+MODEL_META_JSON_NAMES = {
+    "tokenizer.json",
+    "vocabulary.json",
+    "vocab.json",
+    "config.json",
+    "preprocessor_config.json",
+    "generation_config.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+}
+
 
 def _load_gitignore_patterns(root_dir: Path) -> list[str]:
     gi = root_dir / ".gitignore"
@@ -3819,7 +3832,7 @@ def audit_directory(
     """Scan a distribution folder for pre-release security/exposure posture."""
     analysis_limit = _static_analysis_limit(max_analysis_bytes)
     rows: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
     truncated = False
     skipped_runtime = 0
     gi_patterns = _load_gitignore_patterns(root_dir) if respect_gitignore else []
@@ -3851,7 +3864,19 @@ def audit_directory(
             rep = analyze_file(path, cancel_event=cancel_event, max_analysis_bytes=analysis_limit)
         except InterruptedError:
             raise
-        except (OSError, AnalysisLimitError) as exc:
+        except AnalysisLimitError as exc:
+            err_entry: dict[str, Any] = {"path": rel_posix, "error": str(exc)}
+            try:
+                err_entry["size_bytes"] = path.stat().st_size
+                digests, _sz, _mt = _hash_file_digests(path, cancel_event)
+                err_entry["sha256"] = digests["SHA-256"]
+            except InterruptedError:
+                raise
+            except OSError:
+                pass
+            errors.append(err_entry)
+            continue
+        except OSError as exc:
             errors.append({"path": rel_posix, "error": str(exc)})
             continue
 
@@ -3861,6 +3886,12 @@ def audit_directory(
         secret_cnt = len(interesting.get("secret", [])) + len(interesting.get("crypto", []))
         net_cnt = len(interesting.get("url", [])) + len(interesting.get("ip", []))
         hint_cnt = len(rep.get("security_hints", []))
+        is_model_meta = (
+            ext == ".json"
+            and path.name.lower() in MODEL_META_JSON_NAMES
+            and secret_cnt == 0
+            and risk == 0
+        )
 
         flags: list[str] = []
         info_flags: list[str] = []
@@ -3871,13 +3902,15 @@ def audit_directory(
             flags.append("평문_PY_대용량")
         elif ext == ".py" and py_size > 2048:
             info_flags.append("참고_평문_PY")
+        if is_model_meta:
+            info_flags.append("참고_모델_메타")
         if ext in {".bin", ".serial"} and ent < 5.0:
             flags.append("저엔트로피_데이터(평문의심)")
         if secret_cnt > 0:
             flags.append(f"시크릿/키노출({secret_cnt})")
-        if hint_cnt > 0:
+        if hint_cnt > 0 and not is_model_meta:
             flags.append(f"보안키워드({hint_cnt})")
-        if net_cnt > 0:
+        if net_cnt > 0 and not is_model_meta:
             flags.append(f"URL/IP노출({net_cnt})")
         if risk > 0:
             flags.append(f"위험API({risk})")
@@ -3919,7 +3952,7 @@ def audit_directory(
             }
         )
 
-    _non_flagged = (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
+    _non_flagged = (["양호"], ["신뢰 예외"], ["참고_평문_PY"], ["참고_모델_메타"])
     app_items = [r for r in rows if not r["is_runtime"]]
     prod_app_items = [r for r in app_items if not r.get("is_test")]
     test_items = [r for r in app_items if r.get("is_test")]
@@ -3929,7 +3962,10 @@ def audit_directory(
     flagged = [r for r in rows if r["flags"] not in _non_flagged]
     app_flagged = [r for r in prod_app_items if r["flags"] not in _non_flagged]
     test_flagged = [r for r in test_items if r["flags"] not in _non_flagged]
-    app_info = [r for r in prod_app_items if r["flags"] == ["참고_평문_PY"]]
+    app_info = [
+        r for r in prod_app_items
+        if r["flags"] in (["참고_평문_PY"], ["참고_모델_메타"], ["참고_평문_PY", "참고_모델_메타"])
+    ]
 
     top_names = {
         p.name.lower()

@@ -1341,6 +1341,25 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(audit["test_scanned_count"], 1)
             self.assertEqual(audit["test_flagged_count"], 1)
 
+    def test_folder_audit_separates_model_meta_json_and_hashes_oversized_binary(self) -> None:
+        from local_triage import audit_directory
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "tokenizer.json").write_text('{"url": "https://huggingface.co"}', encoding="utf-8")
+            (root / "model.bin").write_bytes(b"\x00" * 2048)
+
+            audit = audit_directory(root, max_analysis_bytes=1024)
+            self.assertEqual(audit["app_scanned_count"], 1)
+            self.assertEqual(audit["app_flagged_count"], 0)
+            self.assertEqual(audit["app_info_count"], 1)
+            self.assertEqual(audit["app_items"][0]["flags"], ["참고_모델_메타"])
+            self.assertTrue(audit["incomplete"])
+            self.assertEqual(len(audit["errors"]), 1)
+            self.assertEqual(audit["errors"][0]["path"], "model.bin")
+            self.assertEqual(audit["errors"][0]["size_bytes"], 2048)
+            self.assertEqual(len(audit["errors"][0]["sha256"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

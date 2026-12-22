@@ -2944,9 +2944,10 @@ class TriageApp:
         all_items = audit["items"]
 
         def _sort_key(x: dict) -> tuple:
+            info_only = x["flags"] in (["참고_평문_PY"], ["참고_모델_메타"])
             return (
-                x["flags"] in (["양호"], ["신뢰 예외"], ["참고_평문_PY"]),
-                x["flags"] == ["참고_평문_PY"],
+                x["flags"] in (["양호"], ["신뢰 예외"], ["참고_평문_PY"], ["참고_모델_메타"]),
+                info_only,
                 -x.get("secret_count", 0),
                 -x.get("security_hint_count", 0),
                 -x["risk_score"],
@@ -2993,7 +2994,7 @@ class TriageApp:
             )
             test_only_flagged = [
                 it for it in sorted(test_items, key=_sort_key)
-                if it["flags"] not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
+                if it["flags"] not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"], ["참고_모델_메타"])
             ]
             if test_only_flagged:
                 for item in test_only_flagged[:20]:
@@ -3029,7 +3030,13 @@ class TriageApp:
             if audit.get("truncated"):
                 lines.append("검사 파일 수 제한에 도달했습니다.")
             for error in audit.get("errors", []):
-                lines.append(f"미검사: {error['path']} — {error['error']}")
+                meta_parts = []
+                if error.get("size_bytes") is not None:
+                    meta_parts.append(f"{error['size_bytes']} B")
+                if error.get("sha256"):
+                    meta_parts.append(f"SHA-256: {error['sha256']}")
+                meta_suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                lines.append(f"미검사: {error['path']} — {error['error']}{meta_suffix}")
 
         self._last_folder_text = "\n".join(lines)
         self._set_lazy_text(
