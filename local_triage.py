@@ -2546,7 +2546,10 @@ def build_actionable_guidance(
                 f"• [Flagged Files: {flagged}건] {reason_desc}\n"
                 f"  → 쉬운 설명: 정상 코드일 수도 있지만 배포 전 불필요한 노출이나 오탐 가능성이 없는지 확인이 필요합니다."
             )
-            actions.append("2) '폴더 일괄 점검' 탭에서 '주의'로 표시된 파일만 골라 실제 필요한 파일인지 확인하세요.")
+            step_no = len(actions) + 1
+            actions.append(
+                f"{step_no}) '폴더 일괄 점검' 탭에서 '주의'로 표시된 파일만 골라 실제 필요한 파일인지 확인하세요."
+            )
         elif not report.get("incomplete"):
             info_cnt = report.get("app_info_count", 0)
             info_note = f" (참고용 평문 .py {info_cnt}건 제외)" if info_cnt else ""
@@ -2567,6 +2570,16 @@ def build_actionable_guidance(
             reasons.append(
                 f"• [배포 누락 체크] 라이선스 파일({lic_txt}) · 의존성 명세({dep_txt}){scan_note}"
             )
+            if not scan_note and (not rel_chk.get("has_license") or not rel_chk.get("has_dependency_manifest")):
+                missing_items = []
+                if not rel_chk.get("has_license"):
+                    missing_items.append("라이선스 파일(LICENSE)")
+                if not rel_chk.get("has_dependency_manifest"):
+                    missing_items.append("의존성 명세(requirements.txt 등)")
+                step_no = len(actions) + 1
+                actions.append(
+                    f"{step_no}) 배포 전 누락된 {', '.join(missing_items)} 포함 여부를 확인하세요."
+                )
         if report.get("incomplete"):
             errs = report.get("errors", [])
             reasons.append(
