@@ -1178,6 +1178,42 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("[검토 권장]", guidance)
         self.assertNotIn("[실행 금지]", guidance)
 
+    def test_explain_triage_risk_overlay_uses_actual_ran_tools_and_ioc_filter(self) -> None:
+        from local_triage import _filter_interesting_string, explain_triage_risk
+
+        report = {
+            "file": "Hermes-setup.exe",
+            "symbols": {"risk_score": 19},
+            "pe_overlay": {
+                "original_size_bytes": 1000 * 1024 * 1024,
+                "pe_core_size_bytes": 946176,
+                "overlay_size_bytes": 999 * 1024 * 1024,
+            },
+            "pipeline": {
+                "stages": [
+                    {"name": "decepticon", "status": "ok"},
+                    {"name": "rea", "status": "ok"},
+                    {"name": "capa", "status": "skipped"},
+                    {"name": "floss", "status": "skipped"},
+                    {"name": "yara", "status": "skipped"},
+                ]
+            },
+        }
+        exp = explain_triage_risk(report, lang="ko")
+        notes = "\n".join(exp["context_notes"])
+        self.assertIn("Decepticon·REA를 수행하고", notes)
+        self.assertNotIn("CAPA·FLOSS", notes)
+        self.assertIn("전체 파일로 해시·서명을 검증", notes)
+        self.assertNotIn("YARA·해시·서명", notes)
+
+        self.assertIsNone(_filter_interesting_string("url", '<dpiAware xmlns="http://schemas.microsoft.com">true</dpiAware>'))
+        self.assertEqual(_filter_interesting_string("url", "https://example.com/setup.exe"), "https://example.com/setup.exe")
+        self.assertIsNone(_filter_interesting_string("ip", 'version="1.0.0.0"'))
+        self.assertIsNone(_filter_interesting_string("ip", "1.0.0.0"))
+        self.assertEqual(_filter_interesting_string("ip", "8.8.8.8"), "8.8.8.8")
+        self.assertIsNone(_filter_interesting_string("email", "TList`1.Pack@System.Generics"))
+        self.assertEqual(_filter_interesting_string("email", "security@example.com"), "security@example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

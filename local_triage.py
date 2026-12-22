@@ -1869,9 +1869,33 @@ def explain_triage_risk(
             orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
             core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
             ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
+            stages = (report.get("pipeline") or {}).get("stages") or []
+            stage_status = {
+                str(st.get("name")): str(st.get("status"))
+                for st in stages
+                if isinstance(st, dict)
+            }
+            core_labels = {
+                "decepticon": "Decepticon",
+                "rea": "REA",
+                "capa": "CAPA",
+                "floss": "FLOSS",
+            }
+            if stage_status:
+                ran_core = [
+                    label
+                    for key, label in core_labels.items()
+                    if stage_status.get(key) == "ok"
+                ]
+                yara_ran = stage_status.get("yara") == "ok"
+            else:
+                ran_core = ["Decepticon"]
+                yara_ran = False
+            core_text = "·".join(ran_core) if ran_core else "PE 코어 검사"
+            full_text = "YARA·해시·서명" if yara_ran else "해시·서명"
             context_notes.append(
-                f"대용량 PE 분리 분석: 전체 {orig_mib:.1f} MiB 중 PE 실행 코드({core_mib:.2f} MiB)로 Decepticon·REA·CAPA·FLOSS를 수행하고, "
-                f"Overlay({ov_mib:.1f} MiB) 포함 전체 파일로 YARA·해시·서명을 검증했습니다."
+                f"대용량 PE 분리 분석: 전체 {orig_mib:.1f} MiB 중 PE 실행 코드({core_mib:.2f} MiB)로 {core_text}를 수행하고, "
+                f"Overlay({ov_mib:.1f} MiB) 포함 전체 파일로 {full_text}을 검증했습니다."
             )
     else:
         if breakdown:
@@ -1907,9 +1931,33 @@ def explain_triage_risk(
             orig_mib = overlay.get("original_size_bytes", 0) / (1024 * 1024)
             core_mib = overlay.get("pe_core_size_bytes", 0) / (1024 * 1024)
             ov_mib = overlay.get("overlay_size_bytes", 0) / (1024 * 1024)
+            stages = (report.get("pipeline") or {}).get("stages") or []
+            stage_status = {
+                str(st.get("name")): str(st.get("status"))
+                for st in stages
+                if isinstance(st, dict)
+            }
+            core_labels = {
+                "decepticon": "Decepticon",
+                "rea": "REA",
+                "capa": "CAPA",
+                "floss": "FLOSS",
+            }
+            if stage_status:
+                ran_core = [
+                    label
+                    for key, label in core_labels.items()
+                    if stage_status.get(key) == "ok"
+                ]
+                yara_ran = stage_status.get("yara") == "ok"
+            else:
+                ran_core = ["Decepticon"]
+                yara_ran = False
+            core_text = "/".join(ran_core) if ran_core else "PE core checks"
+            full_text = "YARA/hash/signature" if yara_ran else "hash/signature"
             context_notes.append(
-                f"Large PE split analysis: Ran Decepticon/REA/CAPA/FLOSS on PE core ({core_mib:.2f} MiB of {orig_mib:.1f} MiB), "
-                f"and YARA/hash/signature checks on the full file including overlay ({ov_mib:.1f} MiB)."
+                f"Large PE split analysis: Ran {core_text} on PE core ({core_mib:.2f} MiB of {orig_mib:.1f} MiB), "
+                f"and {full_text} checks on the full file including overlay ({ov_mib:.1f} MiB)."
             )
 
     return {
@@ -3236,6 +3284,41 @@ def _load_reversing_modules():
     return loaded
 
 
+_CLEAN_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
+_CLEAN_IP_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_CLEAN_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _filter_interesting_string(category: str, raw_text: str) -> str | None:
+    """Filter out obvious XML/version/Delphi-generic extraction noise from IOC categories."""
+    val = raw_text.strip()
+    if not val:
+        return None
+    if category == "url":
+        if any(ch in val for ch in ("<", ">", '"', "'")) or any(ch.isspace() for ch in val):
+            return None
+        if val.lower().startswith(("http://", "https://")) and not _CLEAN_URL_RE.match(val):
+            return None
+        return val
+    if category == "ip":
+        low = val.lower()
+        if "version" in low or "=" in val or '"' in val or not _CLEAN_IP_RE.match(val):
+            return None
+        octets = val.split(".")
+        if any(int(o) > 255 for o in octets):
+            return None
+        if val in {"0.0.0.0", "1.0.0.0"}:
+            return None
+        return val
+    if category == "email":
+        if "`" in val or any(ch in val for ch in ("<", ">", "(", ")", "[", "]")):
+            return None
+        if not _CLEAN_EMAIL_RE.match(val):
+            return None
+        return val
+    return val
+
+
 def analyze_file(
     target: Path,
     min_str_len: int = 5,
@@ -3288,8 +3371,9 @@ def analyze_file(
     for cat in ("url", "ip", "email", "secret", "crypto", "path", "version", "import"):
         seen: list[str] = []
         for s in grouped.get(cat, []):
-            if s.text not in seen:
-                seen.append(s.text)
+            cleaned = _filter_interesting_string(cat, s.text)
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
             if len(seen) >= 30:
                 break
         if seen:
