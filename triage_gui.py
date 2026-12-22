@@ -2995,11 +2995,19 @@ class TriageApp:
                 it for it in sorted(test_items, key=_sort_key)
                 if it["flags"] not in (["양호"], ["신뢰 예외"], ["참고_평문_PY"])
             ]
-            for item in test_only_flagged[:20]:
-                flag_str = ", ".join(item["flags"])
-                lines.append(
-                    f"{flag_str:<40} {item['entropy']:>8.3f} {item['risk_score']:>4} {item['size_bytes']:>10}  {item['rel_path']}"
+            if test_only_flagged:
+                for item in test_only_flagged[:20]:
+                    flag_str = ", ".join(item["flags"])
+                    lines.append(
+                        f"{flag_str:<40} {item['entropy']:>8.3f} {item['risk_score']:>4} {item['size_bytes']:>10}  {item['rel_path']}"
+                    )
+            else:
+                preview = ", ".join(
+                    f"{it['rel_path']} ({'/'.join(it['flags'])}, {it['size_bytes']} B)"
+                    for it in sorted(test_items, key=_sort_key)[:10]
                 )
+                more = f" 외 {len(test_items) - 10}개" if len(test_items) > 10 else ""
+                lines.append(f"  주의 항목 없음 — {preview}{more}")
 
         lines.extend(
             [

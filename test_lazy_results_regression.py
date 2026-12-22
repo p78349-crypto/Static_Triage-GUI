@@ -546,6 +546,54 @@ class LazyResultTests(unittest.TestCase):
         app._apply_language("en", persist=False)
         self.assertEqual(app._last_ai_text, "실제 LLM 요약 본문")
 
+    def test_render_folder_audit_shows_non_empty_body_when_test_flagged_is_zero(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = TriageApp(root)
+        audit = {
+            "root": r"D:\sample-app",
+            "scanned_count": 2,
+            "flagged_count": 0,
+            "app_scanned_count": 1,
+            "app_flagged_count": 0,
+            "app_info_count": 0,
+            "test_scanned_count": 1,
+            "test_flagged_count": 0,
+            "source_scanned_count": 1,
+            "binary_scanned_count": 0,
+            "incomplete": False,
+            "release_checks": {"has_license": True, "has_dependency_manifest": True},
+            "app_items": [
+                {
+                    "rel_path": "cli.py",
+                    "entropy": 5.0,
+                    "risk_score": 0,
+                    "size_bytes": 1024,
+                    "secret_count": 0,
+                    "security_hint_count": 0,
+                    "is_runtime": False,
+                    "is_test": False,
+                    "flags": ["양호"],
+                },
+                {
+                    "rel_path": "test_audio.py",
+                    "entropy": 5.1,
+                    "risk_score": 0,
+                    "size_bytes": 4937,
+                    "secret_count": 0,
+                    "security_hint_count": 0,
+                    "is_runtime": False,
+                    "is_test": True,
+                    "flags": ["참고_평문_PY"],
+                },
+            ],
+            "items": [],
+        }
+        audit["items"] = list(audit["app_items"])
+        with patch.object(app, "_record_folder_audit_history", create=True), patch.object(app, "check_llm_health"):
+            app._render_folder_audit(audit, "")
+        self.assertIn("주의 항목 없음 — test_audio.py (참고_평문_PY, 4937 B)", app._last_folder_text)
+
     def test_button_help_templates_cover_every_language(self):
         from i18n import SUPPORTED_LANGUAGES, button_help_text
 
