@@ -1214,6 +1214,71 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIsNone(_filter_interesting_string("email", "TList`1.Pack@System.Generics"))
         self.assertEqual(_filter_interesting_string("email", "security@example.com"), "security@example.com")
 
+    def test_extract_archive_zip_and_verified_publisher_trust_and_llm_streaming(self) -> None:
+        import zipfile
+        from unittest.mock import MagicMock, patch
+        from local_triage import (
+            extract_archive_for_inspection,
+            extract_verified_authenticode_thumbprint,
+            is_trusted_publisher,
+            query_local_llm,
+            toggle_trusted_publisher,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            zpath = root / "bundle.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("app/main.py", "print('ok')\n")
+                zf.writestr("../escape.txt", "blocked")
+
+            out_dir = root / "extracted"
+            res = extract_archive_for_inspection(zpath, dest_dir=out_dir)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["extracted_files"], 1)
+            self.assertTrue((out_dir / "app" / "main.py").is_file())
+            self.assertFalse((root / "escape.txt").exists())
+
+            pub_path = root / "trusted_publishers.json"
+            signed_report = {
+                "rea": {
+                    "checks": {
+                        "inspect-pe-certificates": {
+                            "authenticode_verified": True,
+                            "certificates": [{"Thumbprint": "ab12cd", "Subject": "CN=Trusted Corp"}],
+                        }
+                    }
+                }
+            }
+            thumb, subj = extract_verified_authenticode_thumbprint(signed_report)
+            self.assertEqual(thumb, "AB12CD")
+            self.assertEqual(subj, "CN=Trusted Corp")
+            self.assertFalse(is_trusted_publisher(signed_report, path=pub_path))
+            self.assertTrue(toggle_trusted_publisher(thumb, subject=subj, path=pub_path))
+            self.assertTrue(is_trusted_publisher(signed_report, path=pub_path))
+            self.assertFalse(toggle_trusted_publisher(thumb, subject=subj, path=pub_path))
+
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"world"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        resp.headers = {"Content-Type": "text/event-stream"}
+        resp.__iter__.return_value = iter(sse_lines)
+        chunks: list[str] = []
+        with patch("local_triage.urllib.request.urlopen", return_value=resp):
+            out_txt = query_local_llm(
+                {"file": "a.exe", "size_bytes": 10},
+                base_url="http://127.0.0.1:8038/v1",
+                model="test",
+                on_chunk=chunks.append,
+            )
+        self.assertEqual(out_txt, "Hello world")
+        self.assertEqual(chunks, ["Hello ", "world"])
+
 
 if __name__ == "__main__":
     unittest.main()

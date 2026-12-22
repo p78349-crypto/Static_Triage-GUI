@@ -107,6 +107,7 @@ HTML_SPLIT_MAX_ITEMS = 300
 SAFE_COPY_MAX_BYTES = 200 * 1024 * 1024
 STATIC_ANALYSIS_MAX_BYTES = 64 * 1024 * 1024
 TRUSTED_HASHES_PATH = _BASE_DIR / "logs" / "trusted_hashes.json"
+TRUSTED_PUBLISHERS_PATH = _BASE_DIR / "logs" / "trusted_publishers.json"
 RECENT_HISTORY_PATH = _BASE_DIR / "logs" / "recent_history.json"
 _TOOL_REPOSITORY_NAMES = {
     "decepticon": ("decepticon", "decepticon-main"),
@@ -3190,6 +3191,168 @@ def toggle_trusted_hash(sha256: str, label: str = "", path: Path | None = None) 
     return True
 
 
+def load_trusted_publishers(path: Path | None = None) -> dict[str, dict[str, str]]:
+    target = path or TRUSTED_PUBLISHERS_PATH
+    try:
+        if target.is_file():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_trusted_publishers(entries: dict[str, dict[str, str]], path: Path | None = None) -> None:
+    target = path or TRUSTED_PUBLISHERS_PATH
+    write_atomic_bytes(target, json.dumps(entries, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def extract_verified_authenticode_thumbprint(report: dict[str, Any]) -> tuple[str, str]:
+    """Return (thumbprint_upper, subject) only when Authenticode signature is verified valid."""
+    rea = report.get("rea") or {}
+    certs_block = rea.get("certificates") if isinstance(rea, dict) else None
+    if not isinstance(certs_block, dict):
+        checks = rea.get("checks") if isinstance(rea, dict) else None
+        if isinstance(checks, dict):
+            certs_block = checks.get("inspect-pe-certificates")
+    if not isinstance(certs_block, dict) or not certs_block.get("authenticode_verified"):
+        return "", ""
+    for cert in certs_block.get("certificates") or []:
+        if isinstance(cert, dict):
+            thumb = str(cert.get("Thumbprint") or cert.get("thumbprint") or "").strip().upper()
+            subj = str(cert.get("Subject") or cert.get("subject") or "").strip()
+            if thumb:
+                return thumb, subj
+    return "", ""
+
+
+def is_trusted_publisher(report: dict[str, Any], path: Path | None = None) -> bool:
+    thumb, _subj = extract_verified_authenticode_thumbprint(report)
+    return bool(thumb) and thumb in load_trusted_publishers(path)
+
+
+def toggle_trusted_publisher(thumbprint: str, subject: str = "", path: Path | None = None) -> bool:
+    key = thumbprint.strip().upper()
+    if not key:
+        raise ValueError("Verified certificate thumbprint is required.")
+    entries = load_trusted_publishers(path)
+    if key in entries:
+        del entries[key]
+        save_trusted_publishers(entries, path)
+        return False
+    entries[key] = {
+        "subject": subject,
+        "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_trusted_publishers(entries, path)
+    return True
+
+
+def _find_7z_executable() -> Path | None:
+    for candidate in (
+        shutil.which("7z"),
+        shutil.which("7za"),
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ):
+        if candidate:
+            p = Path(candidate)
+            if p.is_file():
+                return p
+    return None
+
+
+def extract_archive_for_inspection(
+    target: Path,
+    dest_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Safely extract installer/archive payloads without executing them for folder inspection."""
+    import zipfile
+
+    if not target.is_file():
+        return {"status": "error", "summary": f"Target not found: {target}"}
+    out_dir = dest_dir or Path(
+        tempfile.mkdtemp(prefix=f"triage-extract-{target.stem[:18]}-")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    suffix = target.suffix.lower()
+
+    if suffix in {".zip", ".whl", ".jar", ".apk"}:
+        try:
+            count = 0
+            with zipfile.ZipFile(target, "r") as zf:
+                for member in zf.infolist():
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"status": "cancelled", "summary": "Cancelled by user."}
+                    if member.is_dir():
+                        continue
+                    dest_path = (out_resolved / member.filename).resolve()
+                    if not dest_path.is_relative_to(out_resolved):
+                        continue
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_f, dest_path.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    count += 1
+            return {
+                "status": "ok",
+                "extractor": "zipfile",
+                "extract_dir": str(out_resolved),
+                "extracted_files": count,
+            }
+        except (zipfile.BadZipFile, OSError) as exc:
+            return {"status": "error", "summary": f"ZIP extraction failed: {exc}"}
+
+    seven_z = _find_7z_executable()
+    if seven_z is not None:
+        rc, _stdout, stderr, err_kind = _run_subprocess_cancellable(
+            [str(seven_z), "x", "-y", f"-o{out_resolved}", str(target)],
+            timeout=300,
+            cancel_event=cancel_event,
+        )
+        if err_kind == "cancelled":
+            return {"status": "cancelled", "summary": "Cancelled by user."}
+        if err_kind in {"timeout", "error"} or rc not in {0, 1}:
+            return {
+                "status": "error",
+                "summary": stderr.strip() or f"7z exited with code {rc}.",
+            }
+        extracted_count = sum(1 for p in out_resolved.rglob("*") if p.is_file())
+        return {
+            "status": "ok",
+            "extractor": str(seven_z.name),
+            "extract_dir": str(out_resolved),
+            "extracted_files": extracted_count,
+        }
+
+    if suffix == ".exe":
+        inno = shutil.which("innoextract")
+        if inno:
+            rc, _stdout, stderr, err_kind = _run_subprocess_cancellable(
+                [inno, "-e", "-d", str(out_resolved), str(target)],
+                timeout=300,
+                cancel_event=cancel_event,
+            )
+            if err_kind == "cancelled":
+                return {"status": "cancelled", "summary": "Cancelled by user."}
+            if rc == 0:
+                extracted_count = sum(1 for p in out_resolved.rglob("*") if p.is_file())
+                return {
+                    "status": "ok",
+                    "extractor": "innoextract",
+                    "extract_dir": str(out_resolved),
+                    "extracted_files": extracted_count,
+                }
+            return {"status": "error", "summary": stderr.strip() or "innoextract failed."}
+
+    return {
+        "status": "not_configured",
+        "summary": "7-Zip (7z.exe) or innoextract not found. Install 7-Zip to extract installers/archives safely.",
+    }
+
+
 def load_recent_history(path: Path | None = None) -> list[dict[str, Any]]:
     target = path or RECENT_HISTORY_PATH
     try:
@@ -5118,6 +5281,7 @@ def query_local_llm(
     timeout: int = 120,
     lang: str = "ko",
     unlimited: bool = False,
+    on_chunk: Callable[[str], None] | None = None,
 ) -> str:
     endpoint = base_url.rstrip("/") + "/chat/completions"
     system_prompt = (
@@ -5133,7 +5297,7 @@ def query_local_llm(
     if not unlimited and len(user_payload) > 24000:
         user_payload = user_payload[:24000] + "\n... (truncated)"
 
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "temperature": 0.2,
         "messages": _llm_messages(
@@ -5143,6 +5307,8 @@ def query_local_llm(
             lang,
         ),
     }
+    if on_chunk is not None:
+        body["stream"] = True
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body).encode("utf-8"),
@@ -5152,8 +5318,36 @@ def query_local_llm(
     effective_timeout = None if timeout <= 0 else (max(timeout, 300) if unlimited else timeout)
     try:
         with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+            content_type = str(resp.headers.get("Content-Type") or "").lower()
+            if on_chunk is not None and "text/event-stream" in content_type:
+                chunks: list[str] = []
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        chunks.append(piece)
+                        on_chunk(piece)
+                if chunks:
+                    return "".join(chunks)
+                return ""
             data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"]
+        if on_chunk is not None and content:
+            on_chunk(content)
+        return content
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:

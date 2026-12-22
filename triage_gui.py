@@ -56,12 +56,15 @@ from local_triage import (
     discover_tool_executables,
     discover_tool_repositories,
     export_html_bundle,
+    extract_archive_for_inspection,
+    extract_verified_authenticode_thumbprint,
     fetch_llm_models,
     format_extension_tool_display,
     format_unified_iocs_text,
     inspect_local_pc,
     inspect_tool_readiness,
     is_trusted_hash,
+    is_trusted_publisher,
     load_hash_baseline,
     load_hash_check_history,
     load_recent_history,
@@ -76,6 +79,7 @@ from local_triage import (
     save_pc_baseline,
     verify_external_hash,
     toggle_trusted_hash,
+    toggle_trusted_publisher,
     write_atomic_bytes,
     _hash_file_digests,
 )
@@ -1897,9 +1901,11 @@ class TriageApp:
         menu.add_command(label=self._t("act_reanalyze_ai"), command=self.reanalyze_ai_only)
         menu.add_separator()
         menu.add_command(label=self._t("act_copy_sha"), command=self.copy_sha256)
+        menu.add_command(label=self._t("act_vt_lookup"), command=self.open_virustotal_lookup)
         menu.add_command(label=self._t("act_copy_ai"), command=self.copy_ai_summary)
         menu.add_command(label=self._t("act_copy_ioc"), command=self.copy_unified_iocs)
         menu.add_separator()
+        menu.add_command(label=self._t("act_extract_audit"), command=self.extract_and_audit_archive)
         menu.add_command(label=self._t("act_open_loc"), command=self.open_target_location)
         menu.add_command(
             label=self._t("btn_locked_file"),
@@ -1936,6 +1942,14 @@ class TriageApp:
         )
         menu.add_separator()
         menu.add_command(label=trusted_label, command=self.toggle_current_trusted_hash)
+        pub_thumb, _pub_subj = extract_verified_authenticode_thumbprint(self._last_report or {})
+        if pub_thumb:
+            pub_label = (
+                self._t("act_pub_trust_remove")
+                if is_trusted_publisher(self._last_report or {})
+                else self._t("act_pub_trust_add")
+            )
+            menu.add_command(label=pub_label, command=self.toggle_current_trusted_publisher)
         licensed, _ = is_web_export_licensed()
         lic_label = self._t("act_web_license_on" if licensed else "act_web_license_free")
         menu.add_separator()
@@ -2022,6 +2036,16 @@ class TriageApp:
                         unlimited=unlimited,
                     )
                 else:
+                    streamed: list[str] = []
+                    header = f"{self._t('llm_summary_header')}\n"
+                    self._safe_after(lambda: (self.notebook.select(self.txt_ai.master), self._set_text(self.txt_ai, header)))
+
+                    def _on_chunk(piece: str) -> None:
+                        streamed.append(piece)
+                        if len(streamed) <= 3 or len(streamed) % 4 == 0:
+                            snapshot = header + "".join(streamed)
+                            self._safe_after(lambda s=snapshot: self._set_text(self.txt_ai, s))
+
                     ai_text = query_local_llm(
                         report,
                         base_url=llm_url,
@@ -2029,6 +2053,7 @@ class TriageApp:
                         timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
+                        on_chunk=_on_chunk,
                     )
                 self._safe_after(lambda t=ai_text: self._apply_ai_reanalysis(t))
             except Exception as exc:  # noqa: BLE001
@@ -2124,6 +2149,73 @@ class TriageApp:
                 self._last_ai_text,
                 record_history=False,
             )
+
+    def toggle_current_trusted_publisher(self) -> None:
+        report = self._last_report or {}
+        thumb, subj = extract_verified_authenticode_thumbprint(report)
+        if not thumb:
+            messagebox.showinfo("안내", "유효성이 검증된 Authenticode 서명 정보가 필요합니다.")
+            return
+        added = toggle_trusted_publisher(thumb, subject=subj)
+        self.status_var.set(
+            f"신뢰 서명자 예외 {'등록' if added else '해제'}됨: {subj or thumb[:12]}"
+        )
+        if report and "items" not in report and report.get("kind") != "local_pc_audit":
+            self._render_results(
+                report,
+                getattr(self, "_last_rea_data", {"available": False}),
+                self._last_ai_text,
+                record_history=False,
+            )
+
+    def open_virustotal_lookup(self) -> None:
+        import webbrowser
+
+        sha = str((self._last_report or {}).get("sha256") or "").strip().lower()
+        if not sha:
+            messagebox.showinfo("안내", "SHA-256 해시가 있는 파일 분석 결과가 필요합니다.")
+            return
+        webbrowser.open(f"https://www.virustotal.com/gui/file/{sha}")
+
+    def extract_and_audit_archive(self) -> None:
+        if self._busy:
+            return
+        raw_path = str((self._last_report or {}).get("file") or self.file_var.get() or "").strip().strip('"')
+        if not raw_path:
+            messagebox.showwarning("안내", "먼저 추출할 설치기 또는 압축 파일을 선택하세요.")
+            return
+        src = Path(raw_path)
+        if not src.is_file():
+            messagebox.showerror("오류", f"파일을 찾을 수 없습니다:\n{src}")
+            return
+        self._set_busy(True)
+        self.status_var.set(self._t("st_extracting").format(name=src.name))
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+
+        def _worker() -> None:
+            res = extract_archive_for_inspection(src, cancel_event=cancel_event)
+
+            def _done() -> None:
+                self._cancel_event = None
+                self._set_busy(False)
+                st = res.get("status")
+                if st == "cancelled":
+                    self._finish_hash_cancelled()
+                    return
+                if st != "ok":
+                    messagebox.showwarning("추출 안내", str(res.get("summary") or "추출에 실패했습니다."))
+                    self.status_var.set(str(res.get("summary") or "추출 실패"))
+                    return
+                extract_dir = Path(str(res["extract_dir"]))
+                self.status_var.set(
+                    f"비실행 추출 완료 ({res.get('extracted_files', 0)}개 파일): {extract_dir}"
+                )
+                self.start_folder_audit(target_dir=extract_dir)
+
+            self._safe_after(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def auto_detect_tools(self) -> None:
         search_root = self.tool_search_root_var.get().strip()
@@ -2578,6 +2670,22 @@ class TriageApp:
                     sidecar,
                     json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
                 )
+                if (
+                    isinstance(report, dict)
+                    and str(report.get("sha256") or "").lower() == source_sha256.lower()
+                ):
+                    triage_handoff = dst.with_name(f"{dst.name}.triage.json")
+                    write_atomic_bytes(
+                        triage_handoff,
+                        json.dumps(
+                            {
+                                "report": report,
+                                "ai_summary": self._last_ai_text,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ).encode("utf-8"),
+                    )
                 record_hash_check({
                     "operation": "workspace_copy",
                     "target_path": str(src.resolve()),
@@ -2769,13 +2877,16 @@ class TriageApp:
         )
         self.start_analysis(use_llm=use_ai, source="folder_watch")
 
-    def start_folder_audit(self) -> None:
+    def start_folder_audit(self, target_dir: Path | None = None) -> None:
         if self._busy:
             return
-        folder = filedialog.askdirectory(title="배포 전 일괄 점검할 폴더 선택")
-        if not folder:
-            return
-        root_dir = Path(folder)
+        if target_dir is None:
+            folder = filedialog.askdirectory(title="배포 전 일괄 점검할 폴더 선택")
+            if not folder:
+                return
+            root_dir = Path(folder)
+        else:
+            root_dir = Path(target_dir)
         self._set_busy(True)
         self.status_var.set(self._t("st_folder_auditing").format(path=root_dir))
         cancel_event = threading.Event()
@@ -3714,10 +3825,19 @@ class TriageApp:
                     ai_notice_key = "ai_stopped_notice"
                     ai_text = self._t(ai_notice_key)
                 elif use_llm and llm_url and model:
-                    self.root.after(
-                        0,
+                    self._safe_after(
                         lambda m=model: self.status_var.set(self._t("llm_requesting").format(model=m)),
                     )
+                    streamed: list[str] = []
+                    header = f"{build_actionable_guidance(report, rea_data, lang=lang)}\n\n{self._t('llm_summary_header')}\n"
+                    self._safe_after(lambda: (self.notebook.select(self.txt_ai.master), self._set_text(self.txt_ai, header)))
+
+                    def _on_chunk(piece: str) -> None:
+                        streamed.append(piece)
+                        if len(streamed) <= 3 or len(streamed) % 4 == 0:
+                            snapshot = header + "".join(streamed)
+                            self._safe_after(lambda s=snapshot: self._set_text(self.txt_ai, s))
+
                     ai_text = query_local_llm(
                         report,
                         base_url=llm_url,
@@ -3725,6 +3845,7 @@ class TriageApp:
                         timeout=llm_timeout,
                         lang=lang,
                         unlimited=unlimited,
+                        on_chunk=_on_chunk,
                     )
                 elif use_llm and not model:
                     ai_notice_key = "ai_model_empty_notice"
@@ -3777,7 +3898,7 @@ class TriageApp:
 
     def _render_summary_cards(self, report: dict) -> tuple[dict, bool]:
         overall = compute_overall_triage_summary(report)
-        trusted = is_trusted_hash(str(report.get("sha256") or ""))
+        trusted = is_trusted_hash(str(report.get("sha256") or "")) or is_trusted_publisher(report)
         t = self.colors
         if overall["decepticon_ran"]:
             b = report.get("binary", {})
