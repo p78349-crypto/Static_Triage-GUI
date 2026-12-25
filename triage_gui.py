@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 
 from i18n import (
     SUPPORTED_LANGUAGES,
@@ -429,6 +429,7 @@ class TriageApp:
             ("pc", 116),
             ("locked", 82),
             ("tools", 96),
+            ("ai", 52),
         ):
             nb = RoundedButton(
                 header,
@@ -754,16 +755,10 @@ class TriageApp:
         self._checks.append(self.chk_llm_unlimited)
 
         self.btn_static_limit = RoundedButton(
-            p_ai, "", self._set_static_analysis_limit, width=132, height=28, parent_bg=t["card"]
+            p_ai, "", self._set_static_analysis_limit, width=140, height=28, parent_bg=t["card"]
         )
-        self.btn_static_limit.pack(side="left", padx=(0, 8))
+        self.btn_static_limit.pack(side="left")
         self._buttons_by_parent.append((self.btn_static_limit, "card"))
-
-        self.btn_go_tools = RoundedButton(
-            p_ai, "", lambda: self._select_nav_tab("tools"), width=82, height=28, parent_bg=t["card"]
-        )
-        self.btn_go_tools.pack(side="left")
-        self._buttons_by_parent.append((self.btn_go_tools, "card"))
 
         p_tools = tk.Frame(cfg, bg=t["card"])
         self._panel_widgets.append((p_tools, "card"))
@@ -864,19 +859,8 @@ class TriageApp:
             height=26,
             parent_bg=t["card"],
         )
-        self.btn_no_limits.pack(side="left", padx=(0, 6))
+        self.btn_no_limits.pack(side="left")
         self._buttons_by_parent.append((self.btn_no_limits, "card"))
-
-        self.btn_go_ai = RoundedButton(
-            tool_settings_row,
-            "",
-            lambda: self._select_nav_tab("ai"),
-            width=74,
-            height=26,
-            parent_bg=t["card"],
-        )
-        self.btn_go_ai.pack(side="left")
-        self._buttons_by_parent.append((self.btn_go_ai, "card"))
 
         self.lbl_readiness = tk.Label(
             p_tools,
@@ -1629,7 +1613,7 @@ class TriageApp:
             tile_height=44,
         )
 
-    _SUB_TO_NAV = {"vault": "locked", "ai": "tools"}
+    _SUB_TO_NAV = {"vault": "locked"}
 
     def _select_nav_tab(self, tab_key: str) -> None:
         self._active_nav = tab_key
@@ -1757,8 +1741,7 @@ class TriageApp:
         ):
             self._nav_buttons[key].set_text(self._t(tkey))
         self._nav_buttons["hash"].set_text(self._t("btn_hash").replace(" ▾", "").strip())
-        self.btn_go_ai.set_text(self._t("nav_ai"))
-        self.btn_go_tools.set_text(self._t("nav_tools"))
+        self._nav_buttons["ai"].set_text("AI")
         self.btn_folder.set_text(self._t("btn_folder"))
         self.btn_pc.set_text(self._t("btn_pc"))
         self.btn_watch.set_text(self._t("btn_watch_stop") if self._watch_active else self._t("btn_watch"))
