@@ -696,51 +696,59 @@ class TriageApp:
         self.lbl_watch_dir.pack(side="left", padx=(10, 0), fill="x", expand=True)
         self._labels_fg.append((self.lbl_watch_dir, "card", "muted"))
 
-        # 2-4) 설정 · AI 탭
+        # 2-4) 설정 · AI 탭 (2줄 배치로 잘림 방지)
         p_ai = tk.Frame(cfg, bg=t["card"])
         self._panel_widgets.append((p_ai, "card"))
         self._sub_panels["ai"] = p_ai
 
-        self.lbl_llm_url = tk.Label(p_ai, text="", anchor="w", bg=t["card"], fg=t["muted"], font=FONT_BOLD)
+        ai_row1 = tk.Frame(p_ai, bg=t["card"])
+        ai_row1.pack(fill="x", expand=True)
+        self._panel_widgets.append((ai_row1, "card"))
+
+        ai_row2 = tk.Frame(p_ai, bg=t["card"])
+        ai_row2.pack(fill="x", expand=True, pady=(6, 0))
+        self._panel_widgets.append((ai_row2, "card"))
+
+        self.lbl_llm_url = tk.Label(ai_row1, text="", anchor="w", bg=t["card"], fg=t["muted"], font=FONT_BOLD)
         self.lbl_llm_url.pack(side="left", padx=(0, 6))
         self._labels_fg.append((self.lbl_llm_url, "card", "muted"))
 
         ent_url = tk.Entry(
-            p_ai, textvariable=self.llm_url_var, width=26, bg=t["input"], fg=t["fg"],
+            ai_row1, textvariable=self.llm_url_var, width=26, bg=t["input"], fg=t["fg"],
             insertbackground=t["fg"], relief="flat", font=FONT_MONO,
         )
         ent_url.pack(side="left", ipady=4, padx=(0, 10))
         self._entries.append(ent_url)
 
-        self.lbl_model = tk.Label(p_ai, text="", anchor="w", bg=t["card"], fg=t["muted"], font=FONT_BOLD)
+        self.lbl_model = tk.Label(ai_row1, text="", anchor="w", bg=t["card"], fg=t["muted"], font=FONT_BOLD)
         self.lbl_model.pack(side="left", padx=(0, 6))
         self._labels_fg.append((self.lbl_model, "card", "muted"))
 
         ent_model = tk.Entry(
-            p_ai, textvariable=self.model_var, width=18, bg=t["input"], fg=t["fg"],
+            ai_row1, textvariable=self.model_var, width=18, bg=t["input"], fg=t["fg"],
             insertbackground=t["fg"], relief="flat", font=FONT_MONO,
         )
         ent_model.pack(side="left", ipady=4, padx=(0, 4))
         self._entries.append(ent_model)
 
         self.btn_model = RoundedButton(
-            p_ai, "▾", self._show_model_menu, width=30, height=28, parent_bg=t["card"]
+            ai_row1, "▾", self._show_model_menu, width=30, height=28, parent_bg=t["card"]
         )
         self.btn_model.pack(side="left", padx=(0, 8))
         self._buttons_by_parent.append((self.btn_model, "card"))
 
-        self.btn_ping = RoundedButton(p_ai, "", self.check_llm_health, width=76, height=28, parent_bg=t["card"])
-        self.btn_ping.pack(side="left", padx=(0, 6))
+        self.btn_ping = RoundedButton(ai_row1, "", self.check_llm_health, width=80, height=28, parent_bg=t["card"])
+        self.btn_ping.pack(side="left", padx=(0, 8))
         self._buttons_by_parent.append((self.btn_ping, "card"))
 
         self.llm_badge = tk.Label(
-            p_ai, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=8, pady=4, cursor="hand2"
+            ai_row1, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=8, pady=4, cursor="hand2"
         )
-        self.llm_badge.pack(side="left", padx=(0, 6))
+        self.llm_badge.pack(side="left")
         self.llm_badge.bind("<Button-1>", lambda _e: self._on_llm_badge_click())
 
         self.chk_llm_unlimited = tk.Checkbutton(
-            p_ai,
+            ai_row2,
             text="",
             variable=self.llm_unlimited_var,
             command=self._on_llm_unlimited_toggle,
@@ -751,11 +759,11 @@ class TriageApp:
             activeforeground=t["fg"],
             font=FONT_BOLD,
         )
-        self.chk_llm_unlimited.pack(side="left", padx=(6, 8))
+        self.chk_llm_unlimited.pack(side="left", padx=(0, 12))
         self._checks.append(self.chk_llm_unlimited)
 
         self.btn_static_limit = RoundedButton(
-            p_ai, "", self._set_static_analysis_limit, width=140, height=28, parent_bg=t["card"]
+            ai_row2, "", self._set_static_analysis_limit, width=160, height=28, parent_bg=t["card"]
         )
         self.btn_static_limit.pack(side="left")
         self._buttons_by_parent.append((self.btn_static_limit, "card"))

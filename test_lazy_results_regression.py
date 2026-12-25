@@ -333,15 +333,15 @@ class LazyResultTests(unittest.TestCase):
         root.update()
         check = app.chk_llm_unlimited
         panel = app._sub_panels["ai"]
-        self.assertEqual(check.master, panel)
+        self.assertEqual(check.master.master, panel)
         self.assertGreater(check.winfo_width(), 1)
         self.assertLess(
-            check.winfo_x() + check.winfo_width(),
+            app.btn_static_limit.winfo_x() + app.btn_static_limit.winfo_width(),
             panel.winfo_width(),
         )
         self.assertLessEqual(
-            abs(check.winfo_y() - app.btn_ping.winfo_y()),
-            2,
+            abs(check.winfo_y() - app.btn_static_limit.winfo_y()),
+            4,
         )
 
     def test_button_help_hovers_temporarily_and_clicks_pin_on_right(self):
