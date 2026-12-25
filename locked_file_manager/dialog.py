@@ -75,7 +75,8 @@ def build_locked_file_panel(
         top = ribbon_parent
         row1 = tk.Frame(top, bg=tb_bg)
         row1.pack(fill="x", expand=True)
-        row2 = row1
+        row2 = tk.Frame(top, bg=tb_bg)
+        row2.pack(fill="x", expand=True, pady=(6, 0))
     else:
         top = tk.Frame(container, bg=tb_bg, padx=10, pady=8)
         top.pack(fill="x", padx=10, pady=(10, 6))
@@ -88,18 +89,18 @@ def build_locked_file_panel(
         row1, text=t_lf("target"), bg=tb_bg,
         fg=colors["muted"] if is_ribbon else colors["fg"], font=font_ui,
     )
-    lbl_target.pack(side="left", padx=(0, 4))
+    lbl_target.pack(side="left", padx=(0, 6))
     ent = tk.Entry(
         row1,
         textvariable=path_var,
-        width=14 if is_ribbon else 32,
+        width=28 if is_ribbon else 32,
         bg=entry_bg,
         fg=colors["fg"],
         insertbackground=colors["fg"],
         relief="flat" if is_ribbon else "sunken",
         font=font_ui,
     )
-    ent.pack(side="left", fill="x", expand=True, ipady=4 if is_ribbon else 0, padx=(0, 4 if is_ribbon else 6))
+    ent.pack(side="left", fill="x", expand=True, ipady=4 if is_ribbon else 0, padx=(0, 6))
 
     def _browse() -> None:
         sel = filedialog.askopenfilename(parent=owner, title="잠긴 파일 선택")
@@ -111,12 +112,11 @@ def build_locked_file_panel(
         row1,
         t_lf("browse"),
         _browse,
-        icon="📂" if is_ribbon else "",
-        width=62 if is_ribbon else 82,
-        height=48 if is_ribbon else 28,
+        width=82,
+        height=26 if is_ribbon else 28,
         parent_bg=tb_bg,
     )
-    btn_browse.pack(side="left", padx=(0, 3 if is_ribbon else 0))
+    btn_browse.pack(side="left")
 
     # 2단: 본문 결과 영역
     body = tk.Frame(container, bg=colors["bg"])
@@ -259,26 +259,27 @@ def build_locked_file_panel(
     btn_map: dict[str, Any] = {"browse": btn_browse}
     extra_frames: list[tk.Frame] = []
     if is_ribbon:
+        extra_frames.append(row2)
         for k, icon_ch, w, cmd in (
-            ("diag", "🔍", 66, _run_diagnose),
-            ("quar", "🛡", 66, _do_quarantine),
-            ("delete", "🗑", 66, _do_delete),
-            ("reboot", "🔄", 74, _do_reboot),
-            ("ai", "🤖", 74, _do_ai_summary),
+            ("diag", "🔍", 78, _run_diagnose),
+            ("quar", "🛡", 78, _do_quarantine),
+            ("delete", "🗑", 78, _do_delete),
+            ("reboot", "🔄", 86, _do_reboot),
+            ("ai", "🤖", 86, _do_ai_summary),
         ):
             b = btn_cls(
-                row1, t_lf(k), cmd, icon=icon_ch, accent=(k == "diag"),
-                width=w, height=48, parent_bg=tb_bg,
+                row2, t_lf(k), cmd, icon=icon_ch, accent=(k == "diag"),
+                width=w, height=44, parent_bg=tb_bg,
             )
-            b.pack(side="left", padx=(0, 3))
+            b.pack(side="left", padx=(0, 8))
             btn_map[k] = b
 
         chk_ro = tk.Checkbutton(
-            row1, text=t_lf("ro"), variable=readonly_var,
+            row2, text=t_lf("ro"), variable=readonly_var,
             bg=tb_bg, fg=colors["fg"], selectcolor=entry_bg,
             activebackground=tb_bg, font=font_ui,
         )
-        chk_ro.pack(side="left", padx=(2, 0))
+        chk_ro.pack(side="left", padx=(6, 0))
 
         if vault_ribbon_parent is not None:
             v_row = tk.Frame(vault_ribbon_parent, bg=tb_bg)
