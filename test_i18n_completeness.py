@@ -62,6 +62,7 @@ class I18nCompletenessTests(unittest.TestCase):
                 "tab_rea",
                 "tab_folder",
                 "tab_pc",
+                "btn_hash",
             ):
                 self.assertNotEqual(
                     pack[key],
@@ -75,6 +76,8 @@ class I18nCompletenessTests(unittest.TestCase):
             self.assertIn(code, _LF_PACKS)
             self.assertEqual(set(_LF_PACKS[code].keys()), ko_keys)
             self.assertTrue(tr_lf(code, "title"))
+            for key, val in _LF_PACKS[code].items():
+                self.assertNotIn("?", val, f"Corrupted '?' in {code}.{key}: {val!r}")
             if code not in {"ko", "en"}:
                 self.assertNotEqual(
                     tr_lf(code, "title"), tr_lf("en", "title")

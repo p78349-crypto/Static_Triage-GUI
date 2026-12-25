@@ -1474,6 +1474,123 @@ _NEW_21_PACKS: dict[str, dict[str, str]] = {
     },
 }
 
+_HASH_UI_PACKS: dict[str, dict[str, str]] = {
+    "ja": {
+        "btn_hash": "ハッシュ検査", "hash_save_file": "ファイル基準保存",
+        "hash_save_folder": "フォルダ基準保存", "hash_compare": "ハッシュ比較",
+        "hash_compare_fast": "高速比較", "hash_check_external": "外部ハッシュ照合",
+        "hash_history": "検査履歴",
+    },
+    "zh-CN": {
+        "btn_hash": "哈希检查", "hash_save_file": "保存文件基准",
+        "hash_save_folder": "保存目录基准", "hash_compare": "哈希对比",
+        "hash_compare_fast": "快速对比", "hash_check_external": "外部哈希比对",
+        "hash_history": "检查历史",
+    },
+    "zh-TW": {
+        "btn_hash": "雜湊檢查", "hash_save_file": "儲存檔案基準",
+        "hash_save_folder": "儲存資料夾基準", "hash_compare": "雜湊比對",
+        "hash_compare_fast": "快速比對", "hash_check_external": "外部雜湊比對",
+        "hash_history": "檢查紀錄",
+    },
+    "es": {
+        "btn_hash": "Hash", "hash_save_file": "Guardar archivo",
+        "hash_save_folder": "Guardar carpeta", "hash_compare": "Comparar hash",
+        "hash_compare_fast": "Comp. rápida", "hash_check_external": "Hash externo",
+        "hash_history": "Historial",
+    },
+    "fr": {
+        "btn_hash": "Hachage", "hash_save_file": "Base fichier",
+        "hash_save_folder": "Base dossier", "hash_compare": "Comparer hash",
+        "hash_compare_fast": "Comp. rapide", "hash_check_external": "Hash externe",
+        "hash_history": "Historique",
+    },
+    "de": {
+        "btn_hash": "Hash-Prüfung", "hash_save_file": "Datei-Basis",
+        "hash_save_folder": "Ordner-Basis", "hash_compare": "Hash vergleichen",
+        "hash_compare_fast": "Schnellvergleich", "hash_check_external": "Externer Hash",
+        "hash_history": "Verlauf",
+    },
+    "ru": {
+        "btn_hash": "Хеш", "hash_save_file": "База файла",
+        "hash_save_folder": "База папки", "hash_compare": "Сравнить хеш",
+        "hash_compare_fast": "Быстр. сравн.", "hash_check_external": "Внешний хеш",
+        "hash_history": "История",
+    },
+    "ar": {
+        "btn_hash": "فحص التجزئة", "hash_save_file": "حفظ تجزئة ملف",
+        "hash_save_folder": "حفظ تجزئة مجلد", "hash_compare": "مقارنة التجزئة",
+        "hash_compare_fast": "مقارنة سريعة", "hash_check_external": "تجزئة خارجية",
+        "hash_history": "السجل",
+    },
+    "hi": {
+        "btn_hash": "हैश जाँच", "hash_save_file": "फ़ाइल हैश सहेजें",
+        "hash_save_folder": "फ़ोल्डर सहेजें", "hash_compare": "हैश तुलना",
+        "hash_compare_fast": "त्वरित तुलना", "hash_check_external": "बाहरी हैश",
+        "hash_history": "इतिहास",
+    },
+    "pt": {
+        "btn_hash": "Hash", "hash_save_file": "Salvar arquivo",
+        "hash_save_folder": "Salvar pasta", "hash_compare": "Comparar hash",
+        "hash_compare_fast": "Comp. rápida", "hash_check_external": "Hash externo",
+        "hash_history": "Histórico",
+    },
+    "id": {
+        "btn_hash": "Cek Hash", "hash_save_file": "Simpan berkas",
+        "hash_save_folder": "Simpan folder", "hash_compare": "Bandingkan hash",
+        "hash_compare_fast": "Banding cepat", "hash_check_external": "Hash eksternal",
+        "hash_history": "Riwayat",
+    },
+    "vi": {
+        "btn_hash": "Kiểm tra Hash", "hash_save_file": "Lưu hash tệp",
+        "hash_save_folder": "Lưu thư mục", "hash_compare": "So sánh hash",
+        "hash_compare_fast": "So sánh nhanh", "hash_check_external": "Hash ngoài",
+        "hash_history": "Lịch sử",
+    },
+    "it": {
+        "btn_hash": "Hash", "hash_save_file": "Salva file",
+        "hash_save_folder": "Salva cartella", "hash_compare": "Confronta hash",
+        "hash_compare_fast": "Confr. rapido", "hash_check_external": "Hash esterno",
+        "hash_history": "Cronologia",
+    },
+    "th": {
+        "btn_hash": "ตรวจแฮช", "hash_save_file": "บันทึกไฟล์",
+        "hash_save_folder": "บันทึกโฟลเดอร์", "hash_compare": "เทียบแฮช",
+        "hash_compare_fast": "เทียบด่วน", "hash_check_external": "แฮชภายนอก",
+        "hash_history": "ประวัติ",
+    },
+    "tr": {
+        "btn_hash": "Hash", "hash_save_file": "Dosya kaydet",
+        "hash_save_folder": "Klasör kaydet", "hash_compare": "Hash karşılaştır",
+        "hash_compare_fast": "Hızlı karş.", "hash_check_external": "Dış hash",
+        "hash_history": "Geçmiş",
+    },
+    "nl": {
+        "btn_hash": "Hash-check", "hash_save_file": "Bestand opslaan",
+        "hash_save_folder": "Map opslaan", "hash_compare": "Hash vergelijken",
+        "hash_compare_fast": "Snel vergelijken", "hash_check_external": "Externe hash",
+        "hash_history": "Geschiedenis",
+    },
+    "pl": {
+        "btn_hash": "Hash", "hash_save_file": "Zapisz plik",
+        "hash_save_folder": "Zapisz folder", "hash_compare": "Porównaj hash",
+        "hash_compare_fast": "Szybkie por.", "hash_check_external": "Zewn. hash",
+        "hash_history": "Historia",
+    },
+    "uk": {
+        "btn_hash": "Хеш", "hash_save_file": "База файлу",
+        "hash_save_folder": "База теки", "hash_compare": "Порівняти хеш",
+        "hash_compare_fast": "Швидке порівн.", "hash_check_external": "Зовнішній хеш",
+        "hash_history": "Історія",
+    },
+    "sv": {
+        "btn_hash": "Hash", "hash_save_file": "Spara fil",
+        "hash_save_folder": "Spara mapp", "hash_compare": "Jämför hash",
+        "hash_compare_fast": "Snabbjämför", "hash_check_external": "Extern hash",
+        "hash_history": "Historik",
+    },
+}
+
 for _code, _overrides in _NEW_21_PACKS.items():
     _merged = dict(PACKS["en"])
     _merged.update(_overrides)
@@ -1482,6 +1599,10 @@ for _code, _overrides in _NEW_21_PACKS.items():
 for _lang_code, _extra_pack in _EXTRA_I18N.items():
     if _lang_code in PACKS:
         PACKS[_lang_code].update(_extra_pack)
+
+for _lang_code, _hash_pack in _HASH_UI_PACKS.items():
+    if _lang_code in PACKS:
+        PACKS[_lang_code].update(_hash_pack)
 
 
 def tr(lang: str, key: str) -> str:

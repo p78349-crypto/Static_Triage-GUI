@@ -24,7 +24,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Clean Expired", "report": "Save Report",
     },
     "ja": {
-        "tab_locked": "???", "tab_vault": "???",
+        "tab_locked": "ロック", "tab_vault": "隔離庫",
         "title": "ロックファイル管理", "target": "対象:", "browse": "選択",
         "diag": "原因分析", "quar": "安全隔離", "vault": "隔離一覧",
         "restore": "選択復元", "delete": "完全削除", "purge": "金庫削除",
@@ -34,7 +34,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "期限整理", "report": "レポート保存",
     },
     "zh-CN": {
-        "tab_locked": "????", "tab_vault": "???",
+        "tab_locked": "锁定文件", "tab_vault": "隔离库",
         "title": "锁定文件管理", "target": "目标文件:", "browse": "选择文件",
         "diag": "原因分析", "quar": "安全隔离", "vault": "隔离列表",
         "restore": "选择恢复", "delete": "永久删除", "purge": "清空隔离",
@@ -44,7 +44,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "清理过期", "report": "保存报告",
     },
     "zh-TW": {
-        "tab_locked": "????", "tab_vault": "???",
+        "tab_locked": "鎖定檔案", "tab_vault": "隔離庫",
         "title": "鎖定檔案管理", "target": "目標檔案:", "browse": "選擇檔案",
         "diag": "原因分析", "quar": "安全隔離", "vault": "隔離列表",
         "restore": "選擇還原", "delete": "永久刪除", "purge": "清空隔離",
@@ -54,7 +54,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "清理過期", "report": "儲存報告",
     },
     "es": {
-        "tab_locked": "Bloqueado", "tab_vault": "B?veda",
+        "tab_locked": "Bloqueado", "tab_vault": "Bóveda",
         "title": "Archivos bloqueados", "target": "Archivo:",
         "browse": "Examinar",
         "diag": "Analizar", "quar": "Cuarentena", "vault": "Lista bóveda",
@@ -65,7 +65,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Limpiar exp.", "report": "Guardar inf.",
     },
     "fr": {
-        "tab_locked": "Verrouill?", "tab_vault": "Coffre",
+        "tab_locked": "Verrouillé", "tab_vault": "Coffre",
         "title": "Fichiers verrouillés", "target": "Fichier:",
         "browse": "Parcourir",
         "diag": "Analyser", "quar": "Quarantaine", "vault": "Coffre",
@@ -86,7 +86,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Alte löschen", "report": "Bericht",
     },
     "ru": {
-        "tab_locked": "????.", "tab_vault": "????????",
+        "tab_locked": "Блок.", "tab_vault": "Карантин",
         "title": "Заблок. файлы", "target": "Файл:", "browse": "Обзор",
         "diag": "Анализ", "quar": "Карантин", "vault": "Список",
         "restore": "Восстановить", "delete": "Удалить", "purge": "Очистить",
@@ -96,7 +96,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Удалить стар.", "report": "Отчет",
     },
     "ar": {
-        "tab_locked": "????", "tab_vault": "??????",
+        "tab_locked": "مقفل", "tab_vault": "الخزنة",
         "title": "الملفات المقفلة", "target": "الملف:", "browse": "استعراض",
         "diag": "تحليل", "quar": "عزل آمن", "vault": "قائمة العزل",
         "restore": "استعادة", "delete": "حذف نهائي", "purge": "إفراغ العزل",
@@ -106,7 +106,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "تنظيف المنتهي", "report": "حفظ تقرير",
     },
     "hi": {
-        "tab_locked": "???", "tab_vault": "??????",
+        "tab_locked": "लॉक", "tab_vault": "तिजोरी",
         "title": "लॉक फ़ाइल प्रबंधक", "target": "फ़ाइल:", "browse": "चुनें",
         "diag": "जांच", "quar": "क्वारंटाइन", "vault": "तिजोरी सूची",
         "restore": "पुनर्स्थापित", "delete": "हटाएं", "purge": "तिजोरी साफ",
@@ -137,7 +137,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Bersih Lama", "report": "Laporan",
     },
     "vi": {
-        "tab_locked": "Kh?a", "tab_vault": "Kho",
+        "tab_locked": "Khóa", "tab_vault": "Kho",
         "title": "Tệp bị khóa", "target": "Tệp:", "browse": "Chọn",
         "diag": "Phân tích", "quar": "Cách ly", "vault": "Kho cách ly",
         "restore": "Khôi phục", "delete": "Xóa vĩnh viễn", "purge": "Dọn kho",
@@ -157,7 +157,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Pulisci scad.", "report": "Salva report",
     },
     "th": {
-        "tab_locked": "???????", "tab_vault": "????",
+        "tab_locked": "ถูกล็อก", "tab_vault": "คลัง",
         "title": "จัดการไฟล์ที่ถูกล็อก", "target": "ไฟล์:", "browse": "เรียกดู",
         "diag": "วินิจฉัย", "quar": "กักกัน", "vault": "รายการคลัง",
         "restore": "กู้คืน", "delete": "ลบ", "purge": "ล้างคลัง",
@@ -197,7 +197,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Wyczyść wygasłe", "report": "Zapisz raport",
     },
     "uk": {
-        "tab_locked": "????.", "tab_vault": "???????",
+        "tab_locked": "Блок.", "tab_vault": "Сховище",
         "title": "Заблоковані файли", "target": "Файл:", "browse": "Огляд",
         "diag": "Аналізувати", "quar": "Карантин", "vault": "Список сховища",
         "restore": "Відновити", "delete": "Видалити", "purge": "Очистити сховище",
@@ -207,7 +207,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Очистити простроч.", "report": "Зберегти звіт",
     },
     "sv": {
-        "tab_locked": "L?sta", "tab_vault": "Valv",
+        "tab_locked": "Låsta", "tab_vault": "Valv",
         "title": "Låsta filer", "target": "Fil:", "browse": "Bläddra",
         "diag": "Analysera", "quar": "Karantän", "vault": "Valvlista",
         "restore": "Återställ", "delete": "Ta bort", "purge": "Töm valvet",
