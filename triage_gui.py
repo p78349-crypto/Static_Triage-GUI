@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.6.3"
 
 from i18n import (
     SUPPORTED_LANGUAGES,
