@@ -4,7 +4,8 @@ from __future__ import annotations
 
 _LF_PACKS: dict[str, dict[str, str]] = {
     "ko": {
-        "title": "잠긴 파일 관리", "target": "대상 파일:", "browse": "파일 선택",
+        "title": "잠긴 파일 관리", "tab_locked": "잠긴 파일", "tab_vault": "격리 금고",
+        "target": "대상 파일:", "browse": "파일 선택",
         "diag": "원인 분석", "quar": "안전 격리", "vault": "격리 목록",
         "restore": "선택 복원", "delete": "영구 삭제", "purge": "금고 비우기",
         "reboot": "재부팅 예약", "trace": "재생성 추적", "dups": "동일 해시 찾기",
@@ -13,7 +14,8 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "만료 정리", "report": "리포트 저장",
     },
     "en": {
-        "title": "Locked File Manager", "target": "Target:", "browse": "Browse",
+        "title": "Locked File Manager", "tab_locked": "Locked", "tab_vault": "Vault",
+        "target": "Target:", "browse": "Browse",
         "diag": "Diagnose", "quar": "Quarantine", "vault": "Vault List",
         "restore": "Restore", "delete": "Delete", "purge": "Purge Vault",
         "reboot": "Reboot Del", "trace": "Resurrection", "dups": "Find Dups",
@@ -22,6 +24,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Clean Expired", "report": "Save Report",
     },
     "ja": {
+        "tab_locked": "???", "tab_vault": "???",
         "title": "ロックファイル管理", "target": "対象:", "browse": "選択",
         "diag": "原因分析", "quar": "安全隔離", "vault": "隔離一覧",
         "restore": "選択復元", "delete": "完全削除", "purge": "金庫削除",
@@ -31,6 +34,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "期限整理", "report": "レポート保存",
     },
     "zh-CN": {
+        "tab_locked": "????", "tab_vault": "???",
         "title": "锁定文件管理", "target": "目标文件:", "browse": "选择文件",
         "diag": "原因分析", "quar": "安全隔离", "vault": "隔离列表",
         "restore": "选择恢复", "delete": "永久删除", "purge": "清空隔离",
@@ -40,6 +44,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "清理过期", "report": "保存报告",
     },
     "zh-TW": {
+        "tab_locked": "????", "tab_vault": "???",
         "title": "鎖定檔案管理", "target": "目標檔案:", "browse": "選擇檔案",
         "diag": "原因分析", "quar": "安全隔離", "vault": "隔離列表",
         "restore": "選擇還原", "delete": "永久刪除", "purge": "清空隔離",
@@ -49,6 +54,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "清理過期", "report": "儲存報告",
     },
     "es": {
+        "tab_locked": "Bloqueado", "tab_vault": "B?veda",
         "title": "Archivos bloqueados", "target": "Archivo:",
         "browse": "Examinar",
         "diag": "Analizar", "quar": "Cuarentena", "vault": "Lista bóveda",
@@ -59,6 +65,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Limpiar exp.", "report": "Guardar inf.",
     },
     "fr": {
+        "tab_locked": "Verrouill?", "tab_vault": "Coffre",
         "title": "Fichiers verrouillés", "target": "Fichier:",
         "browse": "Parcourir",
         "diag": "Analyser", "quar": "Quarantaine", "vault": "Coffre",
@@ -69,6 +76,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Purger exp.", "report": "Rapport",
     },
     "de": {
+        "tab_locked": "Gesperrt", "tab_vault": "Tresor",
         "title": "Gesperrte Dateien", "target": "Datei:", "browse": "Wählen",
         "diag": "Analyse", "quar": "Quarantäne", "vault": "Tresorliste",
         "restore": "Herstellen", "delete": "Löschen", "purge": "Tresor leeren",
@@ -78,6 +86,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Alte löschen", "report": "Bericht",
     },
     "ru": {
+        "tab_locked": "????.", "tab_vault": "????????",
         "title": "Заблок. файлы", "target": "Файл:", "browse": "Обзор",
         "diag": "Анализ", "quar": "Карантин", "vault": "Список",
         "restore": "Восстановить", "delete": "Удалить", "purge": "Очистить",
@@ -87,6 +96,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Удалить стар.", "report": "Отчет",
     },
     "ar": {
+        "tab_locked": "????", "tab_vault": "??????",
         "title": "الملفات المقفلة", "target": "الملف:", "browse": "استعراض",
         "diag": "تحليل", "quar": "عزل آمن", "vault": "قائمة العزل",
         "restore": "استعادة", "delete": "حذف نهائي", "purge": "إفراغ العزل",
@@ -96,6 +106,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "تنظيف المنتهي", "report": "حفظ تقرير",
     },
     "hi": {
+        "tab_locked": "???", "tab_vault": "??????",
         "title": "लॉक फ़ाइल प्रबंधक", "target": "फ़ाइल:", "browse": "चुनें",
         "diag": "जांच", "quar": "क्वारंटाइन", "vault": "तिजोरी सूची",
         "restore": "पुनर्स्थापित", "delete": "हटाएं", "purge": "तिजोरी साफ",
@@ -105,6 +116,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "पुराने हटाएं", "report": "रिपोर्ट",
     },
     "pt": {
+        "tab_locked": "Bloq.", "tab_vault": "Cofre",
         "title": "Arquivos bloqueados", "target": "Arquivo:",
         "browse": "Procurar",
         "diag": "Analisar", "quar": "Quarentena", "vault": "Cofre",
@@ -115,6 +127,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Limpar exp.", "report": "Relatório",
     },
     "id": {
+        "tab_locked": "Terkunci", "tab_vault": "Brankas",
         "title": "File Terkunci", "target": "File:", "browse": "Pilih",
         "diag": "Analisis", "quar": "Karantina", "vault": "Daftar Brankas",
         "restore": "Pulihkan", "delete": "Hapus", "purge": "Kosongkan",
@@ -124,6 +137,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Bersih Lama", "report": "Laporan",
     },
     "vi": {
+        "tab_locked": "Kh?a", "tab_vault": "Kho",
         "title": "Tệp bị khóa", "target": "Tệp:", "browse": "Chọn",
         "diag": "Phân tích", "quar": "Cách ly", "vault": "Kho cách ly",
         "restore": "Khôi phục", "delete": "Xóa vĩnh viễn", "purge": "Dọn kho",
@@ -133,6 +147,7 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "expire": "Dọn hết hạn", "report": "Lưu báo cáo",
     },
     "it": {
+        "tab_locked": "Bloccati", "tab_vault": "Caveau",
         "title": "File bloccati", "target": "File:", "browse": "Sfoglia",
         "diag": "Analizza", "quar": "Quarantena", "vault": "Lista caveau",
         "restore": "Ripristina", "delete": "Elimina", "purge": "Svuota caveau",
@@ -140,6 +155,66 @@ _LF_PACKS: dict[str, dict[str, str]] = {
         "hist": "Cronologia", "ai": "Riepilogo IA", "ro": "Togli sola lett.",
         "pc": "Audit PC", "copy_sha": "Copia SHA-256", "vt": "VirusTotal",
         "expire": "Pulisci scad.", "report": "Salva report",
+    },
+    "th": {
+        "tab_locked": "???????", "tab_vault": "????",
+        "title": "จัดการไฟล์ที่ถูกล็อก", "target": "ไฟล์:", "browse": "เรียกดู",
+        "diag": "วินิจฉัย", "quar": "กักกัน", "vault": "รายการคลัง",
+        "restore": "กู้คืน", "delete": "ลบ", "purge": "ล้างคลัง",
+        "reboot": "เมื่อเริ่มใหม่", "trace": "ติดตาม", "dups": "ค้นหาไฟล์ซ้ำ",
+        "hist": "ประวัติ", "ai": "สรุป AI", "ro": "ยกเลิกอ่านอย่างเดียว",
+        "pc": "ตรวจพีซี", "copy_sha": "คัดลอก SHA-256", "vt": "VirusTotal",
+        "expire": "ล้างที่หมดอายุ", "report": "บันทึกรายงาน",
+    },
+    "tr": {
+        "tab_locked": "Kilitli", "tab_vault": "Kasa",
+        "title": "Kilitli Dosyalar", "target": "Dosya:", "browse": "Gözat",
+        "diag": "Analiz", "quar": "Karantina", "vault": "Kasa listesi",
+        "restore": "Geri yükle", "delete": "Sil", "purge": "Kasayı boşalt",
+        "reboot": "Yeniden başl.", "trace": "İzle", "dups": "Kopyaları bul",
+        "hist": "Geçmiş", "ai": "YZ Özeti", "ro": "Salt okunur kaldır",
+        "pc": "PC Denetimi", "copy_sha": "SHA-256 Kopyala", "vt": "VirusTotal",
+        "expire": "Süresi dolanı sil", "report": "Raporu kaydet",
+    },
+    "nl": {
+        "tab_locked": "Vergrend.", "tab_vault": "Kluis",
+        "title": "Vergrendelde bestanden", "target": "Bestand:", "browse": "Bladeren",
+        "diag": "Analyseren", "quar": "Quarantaine", "vault": "Kluislijst",
+        "restore": "Herstellen", "delete": "Verwijderen", "purge": "Kluis legen",
+        "reboot": "Bij herstart", "trace": "Traceren", "dups": "Kopieën zoeken",
+        "hist": "Geschiedenis", "ai": "AI-samenvatting", "ro": "Alleen-lezen uit",
+        "pc": "PC-audit", "copy_sha": "SHA-256 kopiëren", "vt": "VirusTotal",
+        "expire": "Verlopen wissen", "report": "Rapport opslaan",
+    },
+    "pl": {
+        "tab_locked": "Zablok.", "tab_vault": "Skarbiec",
+        "title": "Zablokowane pliki", "target": "Plik:", "browse": "Przeglądaj",
+        "diag": "Analizuj", "quar": "Kwarantanna", "vault": "Lista skarbca",
+        "restore": "Przywróć", "delete": "Usuń", "purge": "Opróżnij skarbiec",
+        "reboot": "Przy restarcie", "trace": "Śledź", "dups": "Szukaj kopii",
+        "hist": "Historia", "ai": "Podsumowanie AI", "ro": "Usuń tylko odczyt",
+        "pc": "Audyt PC", "copy_sha": "Kopiuj SHA-256", "vt": "VirusTotal",
+        "expire": "Wyczyść wygasłe", "report": "Zapisz raport",
+    },
+    "uk": {
+        "tab_locked": "????.", "tab_vault": "???????",
+        "title": "Заблоковані файли", "target": "Файл:", "browse": "Огляд",
+        "diag": "Аналізувати", "quar": "Карантин", "vault": "Список сховища",
+        "restore": "Відновити", "delete": "Видалити", "purge": "Очистити сховище",
+        "reboot": "Після перезапуску", "trace": "Відстежити", "dups": "Знайти копії",
+        "hist": "Історія", "ai": "ШІ-зведення", "ro": "Зняти лише читання",
+        "pc": "Аудит ПК", "copy_sha": "Копіювати SHA-256", "vt": "VirusTotal",
+        "expire": "Очистити простроч.", "report": "Зберегти звіт",
+    },
+    "sv": {
+        "tab_locked": "L?sta", "tab_vault": "Valv",
+        "title": "Låsta filer", "target": "Fil:", "browse": "Bläddra",
+        "diag": "Analysera", "quar": "Karantän", "vault": "Valvlista",
+        "restore": "Återställ", "delete": "Ta bort", "purge": "Töm valvet",
+        "reboot": "Vid omstart", "trace": "Spåra", "dups": "Sök kopior",
+        "hist": "Historik", "ai": "AI-sammanfattning", "ro": "Ta bort skrivskydd",
+        "pc": "PC-revision", "copy_sha": "Kopiera SHA-256", "vt": "VirusTotal",
+        "expire": "Rensa utgångna", "report": "Spara rapport",
     },
 }
 

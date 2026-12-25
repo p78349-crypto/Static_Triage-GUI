@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import io
+import sys
 import tokenize
 from pathlib import Path
 from typing import Any
@@ -16,12 +17,92 @@ from source_inspection_rules import (
 )
 
 
+_BENIGN_IMPORT_TIME_CALLS = frozenset(
+    {
+        "logging.getLogger",
+        "getLogger",
+        "logging.NullHandler",
+        "re.compile",
+        "Path",
+        "pathlib.Path",
+        "Path.cwd",
+        "Path.home",
+        "str",
+        "os.path.join",
+        "os.path.dirname",
+        "os.path.abspath",
+        "os.path.realpath",
+        "os.environ.get",
+        "os.getenv",
+        "threading.Lock",
+        "threading.RLock",
+        "threading.Event",
+        "collections.namedtuple",
+        "namedtuple",
+        "collections.defaultdict",
+        "defaultdict",
+        "collections.Counter",
+        "Counter",
+        "dataclasses.field",
+        "field",
+        "typing.TypeVar",
+        "TypeVar",
+        "typing.Final",
+        "typing.NewType",
+        "functools.lru_cache",
+        "functools.cache",
+        "argparse.ArgumentParser",
+    }
+)
+
+
+def classify_source_finding(category: str, detail: str) -> tuple[str, bool]:
+    """Classify a Python AST finding into (severity, likely_benign)."""
+    if category in {"hardcoded_secret", "dangerous_deserialization", "dynamic_code"}:
+        return "high", False
+    if category in {"external_command", "network_or_download"}:
+        return "caution", False
+    if category == "file_write_or_delete":
+        return "review", False
+    if category == "import_time_execution":
+        normalized = detail.strip()
+        leaf = normalized.rsplit(".", 1)[-1]
+        if (
+            normalized in _BENIGN_IMPORT_TIME_CALLS
+            or (normalized.endswith(".getLogger") and leaf == "getLogger")
+            or normalized.endswith(".resolve")
+            or normalized.endswith(".expanduser")
+        ):
+            return "info", True
+        return "review", False
+    return "review", False
+
+
 class _PythonSourceVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
         self.findings: list[dict[str, Any]] = []
+        self.imports: list[str] = []
+        self.relative_imports: list[str] = []
         self.function_depth = 0
         self.main_guard_depth = 0
         self.findings_truncated = False
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            name = (alias.name or "").strip()
+            if name and name not in self.imports:
+                self.imports.append(name)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = (node.module or "").strip()
+        if node.level and node.level > 0:
+            label = "." * node.level + mod
+            if label and label not in self.relative_imports:
+                self.relative_imports.append(label)
+        elif mod and mod not in self.imports:
+            self.imports.append(mod)
+        self.generic_visit(node)
 
     def _add(
         self,
@@ -34,9 +115,12 @@ class _PythonSourceVisitor(ast.NodeVisitor):
         if len(self.findings) >= _MAX_FINDINGS:
             self.findings_truncated = True
             return
+        severity, likely_benign = classify_source_finding(category, detail)
         self.findings.append(
             {
                 "category": category,
+                "severity": severity,
+                "likely_benign": likely_benign,
                 "line": (
                     line
                     if line is not None
@@ -135,7 +219,7 @@ class _PythonSourceVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = _call_name(node.func)
         leaf = name.rsplit(".", 1)[-1]
-        if leaf in _DYNAMIC_CALLS:
+        if leaf in _DYNAMIC_CALLS and name != "re.compile":
             self._add("dynamic_code", node, name)
         if name in _COMMAND_CALLS:
             self._add("external_command", node, name)
@@ -216,6 +300,21 @@ class _PythonSourceVisitor(ast.NodeVisitor):
         )
 
 
+def _read_bounded_bytes(target: Path, max_bytes: int, chunk_size: int = 65536) -> bytes:
+    """Read at most max_bytes + 1 without pre-allocating a huge buffer for large limits."""
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    with target.open("rb") as handle:
+        while total < limit:
+            chunk = handle.read(min(chunk_size, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    return b"".join(chunks)
+
+
 def inspect_python_source(
     target: Path,
     *,
@@ -223,8 +322,7 @@ def inspect_python_source(
 ) -> dict[str, Any]:
     """Parse and inspect Python source without importing or executing it."""
     try:
-        with target.open("rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        raw = _read_bounded_bytes(target, max_bytes)
     except OSError as exc:
         return {
             "status": "error",
@@ -280,9 +378,15 @@ def inspect_python_source(
             secret_lines.add(line)
 
     counts: dict[str, int] = {}
+    severity_counts: dict[str, int] = {"high": 0, "caution": 0, "review": 0, "info": 0}
     for finding in visitor.findings:
         category = str(finding["category"])
         counts[category] = counts.get(category, 0) + 1
+        sev = str(finding.get("severity") or "review")
+        severity_counts[sev] = severity_counts.get(sev, 0) + 1
+    dependencies = _classify_python_dependencies(
+        target, visitor.imports, visitor.relative_imports
+    )
     return {
         "status": "ok",
         "format": "python",
@@ -290,6 +394,44 @@ def inspect_python_source(
         "finding_count": len(visitor.findings),
         "findings_truncated": visitor.findings_truncated,
         "counts": counts,
+        "severity_counts": severity_counts,
+        "dependencies": dependencies,
         "findings": visitor.findings,
         "execution_performed": False,
+    }
+
+
+def _classify_python_dependencies(
+    target: Path,
+    imports: list[str],
+    relative_imports: list[str],
+    max_items: int = 40,
+) -> dict[str, list[str]]:
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    base_dir = target.parent
+    stdlib: list[str] = []
+    local: list[str] = list(relative_imports)
+    external: list[str] = []
+    for mod in imports:
+        top = mod.split(".", 1)[0]
+        if top in stdlib_names:
+            if mod not in stdlib:
+                stdlib.append(mod)
+            continue
+        rel = Path(*mod.split("."))
+        is_local = (
+            (base_dir / rel).with_suffix(".py").is_file()
+            or (base_dir / rel / "__init__.py").is_file()
+            or (base_dir / top).with_suffix(".py").is_file()
+            or (base_dir / top / "__init__.py").is_file()
+        )
+        if is_local:
+            if mod not in local:
+                local.append(mod)
+        elif mod not in external:
+            external.append(mod)
+    return {
+        "stdlib": sorted(stdlib)[:max_items],
+        "local": sorted(local)[:max_items],
+        "external": sorted(external)[:max_items],
     }

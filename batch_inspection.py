@@ -158,6 +158,118 @@ def _extract_execution_target(command: str) -> str | None:
     return None
 
 
+def _read_bounded_bytes(target: Path, max_bytes: int, chunk_size: int = 65536) -> bytes:
+    """Read at most max_bytes + 1 without pre-allocating a huge buffer for large limits."""
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    with target.open("rb") as handle:
+        while total < limit:
+            chunk = handle.read(min(chunk_size, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    return b"".join(chunks)
+
+
+def classify_batch_finding(category: str) -> tuple[str, bool]:
+    """Classify a batch script finding into (severity, likely_benign)."""
+    if category in {"hardcoded_secret", "powershell_execution"}:
+        return "high", False
+    if category in {"network_download", "system_configuration_change"}:
+        return "caution", False
+    return "review", False
+
+
+_SCRIPT_REF_RE = re.compile(
+    r'(?:^|[\s"&|])(["\']?)(?P<path>[^"\'\r\n<>|]+?\.(?:bat|cmd|py|ps1|vbs))\1(?=$|[\s"&|])',
+    re.IGNORECASE,
+)
+
+
+def _normalize_batch_reference(raw_ref: str, script_dir: Path) -> str:
+    cleaned = raw_ref.strip().strip("\"'")
+    for token in ("%~dp0", "%~dp0\\"):
+        if cleaned.lower().startswith(token):
+            cleaned = cleaned[len(token):]
+    return cleaned.lstrip("\\/") if raw_ref.strip().strip("\"'").lower().startswith("%~dp0") else cleaned
+
+
+def _extract_batch_child_references(
+    target: Path,
+    text: str,
+    *,
+    max_depth: int = 2,
+    max_children: int = 8,
+    max_bytes: int = 262144,
+) -> list[dict[str, Any]]:
+    """Statically follow referenced child scripts inside the same directory tree."""
+    root_dir = target.parent.resolve()
+    visited: set[Path] = {target.resolve()}
+
+    def _scan(current_text: str, current_dir: Path, depth: int) -> list[dict[str, Any]]:
+        if depth > max_depth:
+            return []
+        refs: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        for line_number, raw_line in enumerate(current_text.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("::") or re.match(r"(?i)^rem(?:\s|$)", line):
+                continue
+            for match in _SCRIPT_REF_RE.finditer(line):
+                raw_ref = match.group("path").strip()
+                norm = _normalize_batch_reference(raw_ref, current_dir)
+                if not norm or norm.lower() in seen_local:
+                    continue
+                seen_local.add(norm.lower())
+                candidate = Path(norm)
+                if not candidate.is_absolute():
+                    candidate = current_dir / candidate
+                try:
+                    resolved = candidate.resolve()
+                    in_tree = resolved.is_relative_to(root_dir)
+                except OSError:
+                    resolved = candidate
+                    in_tree = False
+                exists = in_tree and resolved.is_file()
+                ext = candidate.suffix.lower().lstrip(".")
+                entry: dict[str, Any] = {
+                    "line": line_number,
+                    "reference": raw_ref,
+                    "resolved_path": str(resolved) if exists else "",
+                    "exists": exists,
+                    "kind": ext or "script",
+                    "depth": depth,
+                    "children": [],
+                }
+                if exists and resolved not in visited and depth < max_depth and ext in {"bat", "cmd"}:
+                    visited.add(resolved)
+                    try:
+                        child_raw = _read_bounded_bytes(resolved, max_bytes)
+                        if len(child_raw) <= max_bytes:
+                            child_text = child_raw.decode("utf-8-sig", errors="replace")
+                            entry["children"] = _scan(child_text, resolved.parent, depth + 1)
+                    except OSError:
+                        pass
+                refs.append(entry)
+                if len(refs) >= max_children:
+                    return refs
+        return refs
+
+    return _scan(text, root_dir, 1)
+
+
+def _summarize_severity_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {"high": 0, "caution": 0, "review": 0, "info": 0}
+    for item in findings:
+        sev = str(item.get("severity") or "review")
+        if sev not in counts:
+            counts[sev] = 0
+        counts[sev] += 1
+    return counts
+
+
 def inspect_batch_script(
     target: Path,
     *,
@@ -165,8 +277,7 @@ def inspect_batch_script(
 ) -> dict[str, Any]:
     """Inspect batch command indicators without invoking a shell."""
     try:
-        with target.open("rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        raw = _read_bounded_bytes(target, max_bytes)
     except OSError as exc:
         return {
             "status": "error",
@@ -197,8 +308,11 @@ def inspect_batch_script(
             continue
         for category, pattern, detail in _INDICATORS:
             if pattern.search(line):
+                severity, likely_benign = classify_batch_finding(category)
                 finding = {
                     "category": category,
+                    "severity": severity,
+                    "likely_benign": likely_benign,
                     "line": line_number,
                     "detail": detail,
                 }
@@ -218,9 +332,12 @@ def inspect_batch_script(
             or bool(_VARIABLE_REFERENCE.fullmatch(secret_value))
         )
         if secret and secret_value and not is_placeholder:
+            severity, likely_benign = classify_batch_finding("hardcoded_secret")
             findings.append(
                 {
                     "category": "hardcoded_secret",
+                    "severity": severity,
+                    "likely_benign": likely_benign,
                     "line": line_number,
                     "detail": "Sensitive assignment detected; value hidden",
                 }
@@ -229,6 +346,12 @@ def inspect_batch_script(
         if len(findings) >= _MAX_FINDINGS:
             break
 
+    child_references = _extract_batch_child_references(
+        target,
+        text,
+        max_bytes=min(max_bytes, 262144),
+    )
+
     return {
         "status": "ok",
         "format": "batch",
@@ -236,6 +359,8 @@ def inspect_batch_script(
         "finding_count": len(findings),
         "findings_truncated": len(findings) >= _MAX_FINDINGS,
         "counts": counts,
+        "severity_counts": _summarize_severity_counts(findings),
+        "child_references": child_references,
         "findings": findings,
         "execution_performed": False,
     }

@@ -184,3 +184,73 @@ class BatchScriptInspectionTests(unittest.TestCase):
         )
         self.assertEqual(checklist["script_signature_policy"], "not_checked")
         self.assertIn("배치 스크립트 서명 정책: 미검사", checklist["formatted_text"])
+
+    def test_large_unlimited_max_bytes_does_not_raise_memory_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "run.bat"
+            target.write_text("@echo off\necho ok\n", encoding="utf-8")
+            result = inspect_batch_script(target, max_bytes=100 * 1024 * 1024 * 1024)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["execution_performed"])
+
+    def test_batch_findings_include_severity_counts_and_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "deploy.bat"
+            target.write_text(
+                "powershell.exe -NoProfile\n"
+                "curl.exe https://example.invalid/a\n"
+                "del /q temp.dat\n",
+                encoding="utf-8",
+            )
+            result = inspect_batch_script(target, max_bytes=4096)
+
+        self.assertGreaterEqual(result["severity_counts"]["high"], 1)
+        self.assertGreaterEqual(result["severity_counts"]["caution"], 1)
+        self.assertGreaterEqual(result["severity_counts"]["review"], 1)
+
+        guidance = build_actionable_guidance(
+            {
+                "file": "deploy.bat",
+                "symbols": {"risk_score": 0},
+                "binary": {},
+                "packer": {},
+                "batch_inspection": result,
+            }
+        )
+        self.assertIn("근거 등급 분포:", guidance)
+        self.assertIn("위험", guidance)
+        self.assertIn("주의", guidance)
+        self.assertIn("검토 필요", guidance)
+
+    def test_traces_nested_batch_references_statically(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "leaf.py").write_text("print('leaf')\n", encoding="utf-8")
+            (sub / "step.bat").write_text('python "leaf.py"\n', encoding="utf-8")
+            entry = root / "run.bat"
+            entry.write_text('call "sub\\step.bat"\ncall "missing.bat"\n', encoding="utf-8")
+            result = inspect_batch_script(entry, max_bytes=4096)
+
+        refs = result["child_references"]
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(refs[0]["exists"])
+        self.assertEqual(refs[0]["children"][0]["reference"], "leaf.py")
+        self.assertTrue(refs[0]["children"][0]["exists"])
+        self.assertFalse(refs[1]["exists"])
+
+        guidance = build_actionable_guidance(
+            {
+                "file": str(entry),
+                "symbols": {"risk_score": 0},
+                "binary": {},
+                "packer": {},
+                "batch_inspection": result,
+            }
+        )
+        self.assertIn("하위 호출 연결(정적 추적):", guidance)
+        self.assertIn("sub\\step.bat [파일 확인됨]", guidance)
+        self.assertIn("leaf.py [파일 확인됨]", guidance)
+        self.assertIn("missing.bat [미확인/외부]", guidance)

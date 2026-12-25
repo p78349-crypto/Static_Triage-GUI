@@ -2431,6 +2431,88 @@ def _batch_display_counts(
     return counts
 
 
+def _format_python_dependencies(deps: object, lang: str = "ko") -> str:
+    if not isinstance(deps, dict):
+        return ""
+    stdlib = [str(x) for x in deps.get("stdlib") or [] if x]
+    local = [str(x) for x in deps.get("local") or [] if x]
+    external = [str(x) for x in deps.get("external") or [] if x]
+    if not (stdlib or local or external):
+        return ""
+    parts: list[str] = []
+    if lang == "ko":
+        if stdlib:
+            parts.append(f"표준 {len(stdlib)}개")
+        if local:
+            preview = ", ".join(local[:6]) + (f" 외 {len(local) - 6}" if len(local) > 6 else "")
+            parts.append(f"로컬 {len(local)}개({preview})")
+        if external:
+            preview = ", ".join(external[:6]) + (f" 외 {len(external) - 6}" if len(external) > 6 else "")
+            parts.append(f"외부 {len(external)}개({preview})")
+        return " · ".join(parts)
+    if stdlib:
+        parts.append(f"stdlib {len(stdlib)}")
+    if local:
+        preview = ", ".join(local[:6]) + (f" +{len(local) - 6}" if len(local) > 6 else "")
+        parts.append(f"local {len(local)} ({preview})")
+    if external:
+        preview = ", ".join(external[:6]) + (f" +{len(external) - 6}" if len(external) > 6 else "")
+        parts.append(f"external {len(external)} ({preview})")
+    return " · ".join(parts)
+
+
+def _format_child_references(refs: object, lang: str = "ko", indent: str = "    ") -> list[str]:
+    if not isinstance(refs, list) or not refs:
+        return []
+    lines: list[str] = []
+    for item in refs:
+        if not isinstance(item, dict):
+            continue
+        ref = str(item.get("reference") or "").strip()
+        line_no = item.get("line", "-")
+        exists = bool(item.get("exists"))
+        if lang == "ko":
+            status = "파일 확인됨" if exists else "미확인/외부"
+            lines.append(f"{indent}- {line_no}행 → {ref} [{status}]")
+        else:
+            status = "found" if exists else "missing/external"
+            lines.append(f"{indent}- line {line_no} → {ref} [{status}]")
+        children = item.get("children")
+        if isinstance(children, list) and children:
+            lines.extend(_format_child_references(children, lang=lang, indent=indent + "  "))
+    return lines
+
+
+def _format_severity_counts(severity_counts: object, lang: str = "ko") -> str:
+    if not isinstance(severity_counts, dict):
+        return ""
+    if lang == "ko":
+        labels = (
+            ("high", "위험"),
+            ("caution", "주의"),
+            ("review", "검토 필요"),
+            ("info", "정보(정상 관용)"),
+        )
+        parts = [
+            f"{label} {int(severity_counts.get(key, 0))}건"
+            for key, label in labels
+            if int(severity_counts.get(key, 0) or 0) > 0
+        ]
+        return " · ".join(parts)
+    labels = (
+        ("high", "High"),
+        ("caution", "Caution"),
+        ("review", "Review"),
+        ("info", "Info (benign)"),
+    )
+    parts = [
+        f"{label} {int(severity_counts.get(key, 0))}"
+        for key, label in labels
+        if int(severity_counts.get(key, 0) or 0) > 0
+    ]
+    return " · ".join(parts)
+
+
 def format_batch_finding_details(
     finding: dict[str, Any],
     lang: str = "ko",
@@ -2725,11 +2807,28 @@ def build_actionable_guidance(
                 f"{name} {count}건"
                 for name, count in sorted(source_counts.items())
             ) or "탐지 항목 없음"
-            reasons.append(
+            sev_text = _format_severity_counts(source_result.get("severity_counts"), lang="ko")
+            benign_items = [
+                f"{item.get('line', '-')}행 {item.get('detail', '-')}"
+                for item in source_result.get("findings") or []
+                if item.get("likely_benign")
+            ]
+            source_lines = [
                 "• [Python 소스 정적 분석] AST 기반 검사 완료. "
-                "파일을 import하거나 실행하지 않았습니다.\n"
-                f"  → 점검 항목 결과: {counts_text}"
-            )
+                "파일을 import하거나 실행하지 않았습니다.",
+                f"  → 점검 항목 결과: {counts_text}",
+            ]
+            if sev_text:
+                source_lines.append(f"  → 근거 등급 분포: {sev_text}")
+            dep_text = _format_python_dependencies(source_result.get("dependencies"), lang="ko")
+            if dep_text:
+                source_lines.append(f"  → 의존성 분류: {dep_text}")
+            if benign_items:
+                preview = ", ".join(benign_items[:5])
+                if len(benign_items) > 5:
+                    preview += f" 외 {len(benign_items) - 5}건"
+                source_lines.append(f"  → 정상 관용(오탐 낮음): {preview}")
+            reasons.append("\n".join(source_lines))
         else:
             source_error = source_result.get(
                 "error",
@@ -2754,11 +2853,18 @@ def build_actionable_guidance(
                 f"{category_labels.get(name, name)} {count}건"
                 for name, count in sorted(batch_counts.items())
             ) or "검사한 위험 패턴과 일치 항목 없음"
-            reasons.append(
+            batch_sev = _format_severity_counts(batch_result.get("severity_counts"), lang="ko")
+            batch_msg = (
                 "• [배치 파일 정적 검사] 실행 없이 알려진 명령 패턴만 "
                 "검사했습니다.\n"
                 f"  → 결과: {batch_summary}"
             )
+            if batch_sev:
+                batch_msg += f"\n  → 근거 등급 분포: {batch_sev}"
+            child_lines = _format_child_references(batch_result.get("child_references"), lang="ko")
+            if child_lines:
+                batch_msg += "\n  → 하위 호출 연결(정적 추적):\n" + "\n".join(child_lines)
+            reasons.append(batch_msg)
             for finding in batch_result.get("findings") or []:
                 details = format_batch_finding_details(finding)
                 if details:
@@ -2912,6 +3018,11 @@ def build_actionable_guidance(
         *(
             ["최종 결과: 적용 가능한 검사 결과를 기준으로 판단하며, 실행 시 동작은 확인되지 않았습니다."]
             if isinstance(source_result, dict) or isinstance(batch_result, dict)
+            else []
+        ),
+        *(
+            ["", format_report_diff(report["previous_diff"], lang="ko")]
+            if isinstance(report.get("previous_diff"), dict)
             else []
         ),
         "",
@@ -3080,10 +3191,17 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
     source_result = report.get("source_inspection")
     if isinstance(source_result, dict):
         if source_result.get("status") == "ok":
-            reasons.append(
+            sev_text = _format_severity_counts(source_result.get("severity_counts"), lang="en")
+            src_msg = (
                 "• [Python source static analysis] AST checks completed "
                 "without importing or executing the file."
             )
+            if sev_text:
+                src_msg += f"\n  → Severity breakdown: {sev_text}"
+            dep_text = _format_python_dependencies(source_result.get("dependencies"), lang="en")
+            if dep_text:
+                src_msg += f"\n  → Dependencies: {dep_text}"
+            reasons.append(src_msg)
         else:
             source_error = source_result.get(
                 "error",
@@ -3110,11 +3228,18 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
                 f"{category_labels.get(name, name)} {count}"
                 for name, count in sorted(batch_counts.items())
             ) or "no known command patterns matched"
-            reasons.append(
+            batch_sev = _format_severity_counts(batch_result.get("severity_counts"), lang="en")
+            batch_msg = (
                 "• [Batch script static inspection] Known command patterns "
                 "were checked without executing the script.\n"
                 f"  → Result: {batch_summary}"
             )
+            if batch_sev:
+                batch_msg += f"\n  → Severity breakdown: {batch_sev}"
+            child_lines = _format_child_references(batch_result.get("child_references"), lang="en")
+            if child_lines:
+                batch_msg += "\n  → Child script references (static trace):\n" + "\n".join(child_lines)
+            reasons.append(batch_msg)
             for finding in batch_result.get("findings") or []:
                 details = format_batch_finding_details(finding, lang="en")
                 if details:
@@ -3210,6 +3335,11 @@ def _build_actionable_guidance_en(report: dict[str, Any]) -> str:
                 "runtime behavior was not verified."
             ]
             if isinstance(source_result, dict) or isinstance(batch_result, dict)
+            else []
+        ),
+        *(
+            ["", format_report_diff(report["previous_diff"], lang="en")]
+            if isinstance(report.get("previous_diff"), dict)
             else []
         ),
         "",
@@ -3460,6 +3590,174 @@ def record_recent_history(
     history = history[:10]
     write_atomic_bytes(target, json.dumps(history, ensure_ascii=False, indent=2).encode("utf-8"))
     return history
+
+
+def _finding_diff_key(item: dict[str, Any]) -> tuple[str, int, str]:
+    return (
+        str(item.get("category") or ""),
+        int(item.get("line") or 0),
+        str(item.get("detail") or ""),
+    )
+
+
+def find_previous_report_for_file(
+    file_path: str,
+    history: list[dict[str, Any]] | None = None,
+    *,
+    exclude_analyzed_at: str = "",
+) -> dict[str, Any] | None:
+    """Find the most recent historical report for the same file path."""
+    if not file_path:
+        return None
+    norm_target = os.path.normcase(os.path.normpath(file_path))
+    entries = history if history is not None else load_recent_history()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_file = str(entry.get("file") or "")
+        if not entry_file:
+            continue
+        if os.path.normcase(os.path.normpath(entry_file)) != norm_target:
+            continue
+        prev = entry.get("report")
+        if not isinstance(prev, dict):
+            continue
+        if exclude_analyzed_at and str(prev.get("analyzed_at") or "") == exclude_analyzed_at:
+            continue
+        return prev
+    return None
+
+
+def compute_report_diff(
+    current_report: dict[str, Any],
+    previous_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute a concise diff between current and previous static triage reports."""
+    prev_overall = compute_overall_triage_summary(previous_report)
+    curr_overall = compute_overall_triage_summary(current_report)
+    prev_sha = str(previous_report.get("sha256") or "")
+    curr_sha = str(current_report.get("sha256") or "")
+    sha_changed = bool(prev_sha and curr_sha and prev_sha.lower() != curr_sha.lower())
+
+    prev_risk = prev_overall.get("risk_score")
+    curr_risk = curr_overall.get("risk_score")
+    risk_delta = (curr_risk - prev_risk) if isinstance(prev_risk, int) and isinstance(curr_risk, int) else None
+    yara_delta = int(curr_overall.get("yara_matches") or 0) - int(prev_overall.get("yara_matches") or 0)
+    capa_delta = int(curr_overall.get("capa_rules") or 0) - int(prev_overall.get("capa_rules") or 0)
+
+    def _diff_findings(section_key: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        prev_items = (previous_report.get(section_key) or {}).get("findings") or []
+        curr_items = (current_report.get(section_key) or {}).get("findings") or []
+        prev_map = {_finding_diff_key(x): x for x in prev_items if isinstance(x, dict)}
+        curr_map = {_finding_diff_key(x): x for x in curr_items if isinstance(x, dict)}
+        added = [curr_map[k] for k in curr_map if k not in prev_map]
+        removed = [prev_map[k] for k in prev_map if k not in curr_map]
+        return added, removed
+
+    src_added, src_removed = _diff_findings("source_inspection")
+    bat_added, bat_removed = _diff_findings("batch_inspection")
+    prev_sev = str(prev_overall.get("severity") or "")
+    curr_sev = str(curr_overall.get("severity") or "")
+    sev_changed = bool(prev_sev and curr_sev and prev_sev != curr_sev)
+    has_changes = bool(
+        sha_changed
+        or sev_changed
+        or (risk_delta not in (None, 0))
+        or yara_delta != 0
+        or capa_delta != 0
+        or src_added
+        or src_removed
+        or bat_added
+        or bat_removed
+    )
+    return {
+        "previous_analyzed_at": str(previous_report.get("analyzed_at") or ""),
+        "previous_sha256": prev_sha,
+        "current_sha256": curr_sha,
+        "sha256_changed": sha_changed,
+        "previous_severity": prev_sev,
+        "current_severity": curr_sev,
+        "severity_changed": sev_changed,
+        "risk_score_delta": risk_delta,
+        "yara_delta": yara_delta,
+        "capa_delta": capa_delta,
+        "source_added": src_added[:10],
+        "source_removed": src_removed[:10],
+        "batch_added": bat_added[:10],
+        "batch_removed": bat_removed[:10],
+        "has_changes": has_changes,
+    }
+
+
+def format_report_diff(diff: object, lang: str = "ko") -> str:
+    """Format a computed report diff block for guidance and Markdown exports."""
+    if not isinstance(diff, dict):
+        return ""
+    prev_at = str(diff.get("previous_analyzed_at") or "이전 기록")
+    if lang == "ko":
+        lines = [f"=== [이전 분석과 비교 (Diff) — 기준: {prev_at}] ==="]
+        if diff.get("sha256_changed"):
+            lines.append("• SHA-256: 변경됨 (파일 내용이 수정됨)")
+        elif diff.get("previous_sha256"):
+            lines.append("• SHA-256: 동일 (변경 없음)")
+        if diff.get("severity_changed"):
+            lines.append(f"• 위험 등급: {diff.get('previous_severity')} → {diff.get('current_severity')}")
+        deltas: list[str] = []
+        if diff.get("risk_score_delta") not in (None, 0):
+            deltas.append(f"위험점수 {diff['risk_score_delta']:+d}")
+        if diff.get("capa_delta"):
+            deltas.append(f"CAPA {diff['capa_delta']:+d}건")
+        if diff.get("yara_delta"):
+            deltas.append(f"YARA {diff['yara_delta']:+d}건")
+        if deltas:
+            lines.append("• 지표 변화: " + ", ".join(deltas))
+        for label, key in (
+            ("신규 Python 항목", "source_added"),
+            ("해소된 Python 항목", "source_removed"),
+            ("신규 배치 항목", "batch_added"),
+            ("해소된 배치 항목", "batch_removed"),
+        ):
+            items = diff.get(key) or []
+            if items:
+                preview = ", ".join(
+                    f"{it.get('line', '-')}행 {it.get('category', '-')}" for it in items[:5]
+                )
+                lines.append(f"• {label} ({len(items)}건): {preview}")
+        if not diff.get("has_changes"):
+            lines.append("• 이전 분석 대비 변경된 지표나 탐지 항목이 없습니다.")
+        return "\n".join(lines)
+
+    lines = [f"=== [Diff vs Previous Analysis — baseline: {prev_at}] ==="]
+    if diff.get("sha256_changed"):
+        lines.append("• SHA-256: CHANGED (file content modified)")
+    elif diff.get("previous_sha256"):
+        lines.append("• SHA-256: unchanged")
+    if diff.get("severity_changed"):
+        lines.append(f"• Severity: {diff.get('previous_severity')} → {diff.get('current_severity')}")
+    deltas = []
+    if diff.get("risk_score_delta") not in (None, 0):
+        deltas.append(f"risk {diff['risk_score_delta']:+d}")
+    if diff.get("capa_delta"):
+        deltas.append(f"CAPA {diff['capa_delta']:+d}")
+    if diff.get("yara_delta"):
+        deltas.append(f"YARA {diff['yara_delta']:+d}")
+    if deltas:
+        lines.append("• Metric deltas: " + ", ".join(deltas))
+    for label, key in (
+        ("New Python findings", "source_added"),
+        ("Resolved Python findings", "source_removed"),
+        ("New batch findings", "batch_added"),
+        ("Resolved batch findings", "batch_removed"),
+    ):
+        items = diff.get(key) or []
+        if items:
+            preview = ", ".join(
+                f"line {it.get('line', '-')} {it.get('category', '-')}" for it in items[:5]
+            )
+            lines.append(f"• {label} ({len(items)}): {preview}")
+    if not diff.get("has_changes"):
+        lines.append("• No changes compared to the previous analysis.")
+    return "\n".join(lines)
 
 
 TEXT_EXTENSIONS = {
@@ -4775,6 +5073,9 @@ def render_markdown_report(
         guidance = build_actionable_guidance(report, lang=lang)
         lines.append("\n## Recommended Next Steps\n")
         lines.append(guidance)
+    if isinstance(report.get("previous_diff"), dict):
+        lines.append("\n## Diff vs Previous Analysis\n")
+        lines.append(format_report_diff(report["previous_diff"], lang="en"))
     if isinstance(report.get("source_inspection"), dict):
         source = report["source_inspection"]
         lines.extend(
@@ -4786,11 +5087,17 @@ def render_markdown_report(
         )
         if source.get("error"):
             lines.append(f"- **Error**: {source['error']}")
+        dep_md = _format_python_dependencies(source.get("dependencies"), lang="en")
+        if dep_md:
+            lines.append(f"- **Dependencies**: {dep_md}")
         for finding in source.get("findings") or []:
+            sev = str(finding.get("severity") or "").strip()
+            benign_tag = " (likely benign)" if finding.get("likely_benign") else ""
+            sev_prefix = f"[{sev}] " if sev else ""
             lines.append(
-                f"- `{finding.get('category', '-')}` "
+                f"- {sev_prefix}`{finding.get('category', '-')}` "
                 f"(line {finding.get('line', '-')})"
-                f": {finding.get('detail', '-')}"
+                f": {finding.get('detail', '-')}{benign_tag}"
             )
     if isinstance(report.get("batch_inspection"), dict):
         batch = report["batch_inspection"]
@@ -4803,9 +5110,15 @@ def render_markdown_report(
         )
         if batch.get("error"):
             lines.append(f"- **Error**: {batch['error']}")
+        child_md = _format_child_references(batch.get("child_references"), lang="en", indent="  ")
+        if child_md:
+            lines.append("- **Child script references (static trace)**:")
+            lines.extend(child_md)
         for finding in batch.get("findings") or []:
+            sev = str(finding.get("severity") or "").strip()
+            sev_prefix = f"[{sev}] " if sev else ""
             lines.append(
-                f"- `{finding.get('category', '-')}` "
+                f"- {sev_prefix}`{finding.get('category', '-')}` "
                 f"(line {finding.get('line', '-')})"
                 f": {finding.get('detail', '-')}"
             )
@@ -5315,13 +5628,16 @@ def export_html_bundle(
 
 
 LLM_OUTPUT_LANGUAGE_INSTRUCTIONS = {
-    "ko": "중요: 전체 응답을 반드시 한국어로만 작성하세요. "
-    "다른 언어를 사용하지 마세요.",
-    "en": "CRITICAL: You MUST write the entire response strictly in English. "
-    "Do not use Korean or any other language.",
-    "ja": "重要: 回答全体を必ず日本語だけで書いてください。他の言語は使わないでください。",
-    "zh-CN": "重要：整个回复必须只使用简体中文。不要使用其他语言。",
-    "zh-TW": "重要：整份回覆必須只使用繁體中文。請勿使用其他語言。",
+    "ko": "중요: 설명 문장은 반드시 한국어로 작성하세요. "
+    "단, 파일 경로, 해시값(SHA-256 등), 도구명(Decepticon, REA, CAPA, FLOSS, YARA), "
+    "함수·API·심볼명 등 고유 기술 식별자는 번역하거나 생략하지 말고 원문 그대로 표기하세요. "
+    "내부 추론 과정(thinking/analysis)은 출력하지 말고 최종 보고서만 작성하세요.",
+    "en": "CRITICAL: Write all narrative explanations strictly in English. "
+    "Preserve original file paths, hashes (e.g., SHA-256), tool names, and symbol identifiers as-is. "
+    "Do not output internal reasoning or thinking blocks.",
+    "ja": "重要: 回答の説明文は必ず日本語で書いてください。ファイルパス・ハッシュ・ツール名・識別子は原文のまま記載してください。",
+    "zh-CN": "重要：说明文字必须使用简体中文，文件路径、哈希值、工具名和代码标识符请保留原文。",
+    "zh-TW": "重要：說明文字必須使用繁體中文，檔案路徑、雜湊值、工具名稱與程式碼識別符請保留原文。",
     "es": "CRÍTICO: debes escribir toda la respuesta estrictamente en español. "
     "No uses otro idioma.",
     "fr": "CRITIQUE : écrivez toute la réponse strictement en français. "
@@ -5340,6 +5656,12 @@ LLM_OUTPUT_LANGUAGE_INSTRUCTIONS = {
     "Không sử dụng ngôn ngữ khác.",
     "it": "IMPORTANTE: scrivi l'intera risposta rigorosamente in italiano. "
     "Non usare altre lingue.",
+    "th": "สำคัญ: เขียนคำอธิบายเป็นภาษาไทย โดยคงเส้นทางไฟล์ แฮช ชื่อเครื่องมือ และตัวระบุทางเทคนิคไว้ตามเดิม",
+    "tr": "ÖNEMLİ: Açıklamaları Türkçe yazın. Dosya yolları, hash değerleri, araç adları ve semboller olduğu gibi kalsın.",
+    "nl": "BELANGRIJK: Schrijf alle uitleg in het Nederlands. Behoud bestandspaden, hashes, toolnamen en symbolen origineel.",
+    "pl": "WAŻNE: Wszystkie opisy pisz po polsku. Zachowaj oryginalne ścieżki plików, hashe, nazwy narzędzi i symbole.",
+    "uk": "ВАЖЛИВО: Пишіть пояснення українською мовою. Шляхи до файлів, хеші, назви інструментів і символи залишайте без змін.",
+    "sv": "VIKTIGT: Skriv alla förklaringar på svenska. Behåll filsökvägar, hashvärden, verktygsnamn och symboler i original.",
 }
 
 
@@ -5366,6 +5688,73 @@ def _llm_messages(
             "content": f"{user_prompt}\n\n{language_instruction}",
         },
     ]
+
+
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thought|\|thought\|)>.*?</(?:think|thought|\|thought\|)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_HARMONY_SPECIAL_TOKEN_RE = re.compile(
+    r"<\|(?:return|end|start|call|message|channel)\|>",
+    re.IGNORECASE,
+)
+_PENDING_REASONING_PREFIXES = (
+    "to=self",
+    "<think>",
+    "<thought>",
+    "<|thought|>",
+    "<|channel|>analysis",
+    "<|start|>analysis",
+)
+
+
+def strip_llm_reasoning(text: str, *, strip_trailing: bool = True) -> str:
+    """Remove model thinking/reasoning blocks (e.g. <think>, Harmony channels, to=self)."""
+    if not text:
+        return ""
+    cleaned = text.lstrip()
+
+    if "<|channel|>final<|message|>" in cleaned:
+        cleaned = cleaned.rsplit("<|channel|>final<|message|>", 1)[-1]
+        cleaned = _HARMONY_SPECIAL_TOKEN_RE.sub("", cleaned)
+
+    if cleaned.lower().startswith("to=self"):
+        marker = "assistant to=user"
+        idx = cleaned.lower().rfind(marker)
+        if idx != -1:
+            cleaned = cleaned[idx + len(marker):]
+
+    cleaned = _THINK_BLOCK_RE.sub("", cleaned)
+    cleaned = _HARMONY_SPECIAL_TOKEN_RE.sub("", cleaned)
+    return cleaned.strip() if strip_trailing else cleaned.lstrip()
+
+
+def _extract_streaming_visible_text(raw_text: str) -> str:
+    """Return user-visible portion of streaming LLM output while hiding incomplete reasoning."""
+    stripped = raw_text.lstrip()
+    if not stripped:
+        return ""
+    lowered = stripped.lower()
+
+    for prefix in _PENDING_REASONING_PREFIXES:
+        if len(lowered) < len(prefix) and prefix.startswith(lowered):
+            return ""
+
+    if lowered.startswith("to=self"):
+        if "assistant to=user" not in lowered:
+            return ""
+    elif lowered.startswith("<think>") and "</think>" not in lowered:
+        return ""
+    elif lowered.startswith("<thought>") and "</thought>" not in lowered:
+        return ""
+    elif lowered.startswith("<|thought|>") and "</|thought|>" not in lowered:
+        return ""
+    elif (
+        lowered.startswith("<|channel|>analysis") or lowered.startswith("<|start|>analysis")
+    ) and "<|channel|>final<|message|>" not in lowered:
+        return ""
+
+    return strip_llm_reasoning(raw_text, strip_trailing=False)
 
 
 def query_folder_audit_llm(
@@ -5430,11 +5819,34 @@ def query_folder_audit_llm(
     try:
         with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        return strip_llm_reasoning(str(data["choices"][0]["message"]["content"]))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         return f"[LLM 응답 파싱 실패: {exc}]"
+
+
+def _format_llm_http_error(exc: Exception) -> str:
+    """Format HTTPError with server-supplied detail message when available."""
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            raw = exc.read(1024).decode("utf-8", errors="replace").strip()
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                    err = parsed.get("error") if isinstance(parsed, dict) else None
+                    if isinstance(err, dict) and err.get("message"):
+                        detail = str(err["message"]).strip()
+                    else:
+                        detail = raw[:300]
+                except json.JSONDecodeError:
+                    detail = raw[:300]
+        except Exception:
+            detail = ""
+        if detail:
+            return f"{exc} ({detail})"
+    return str(exc)
 
 
 def query_local_llm(
@@ -5453,37 +5865,40 @@ def query_local_llm(
         "REA 보안 완화/서명 정보, CAPA 탐지 행위, FLOSS 난독화 문자열, YARA 룰 매칭 요약을 종합해 "
         "1) 파일 성격 요약, 2) 의심 지표(IOC · 행위 · 룰 매칭), "
         "3) 오탐 가능성 여부, "
-        "4) 권장 후속 조치(격리/추가 확인)를 간결하고 객관적으로 정리하세요."
-    )
-    compact_report = build_llm_triage_payload(report, unlimited=unlimited)
-    user_payload = json.dumps(compact_report, ensure_ascii=False, indent=2)
-    if not unlimited and len(user_payload) > 24000:
-        user_payload = user_payload[:24000] + "\n... (truncated)"
-
-    body: dict[str, Any] = {
-        "model": model,
-        "temperature": 0.2,
-        "messages": _llm_messages(
-            system_prompt,
-            "다음 정적 분석 결과를 방어 관점에서 평가해 주세요:\n\n"
-            f"```json\n{user_payload}\n```",
-            lang,
-        ),
-    }
-    if on_chunk is not None:
-        body["stream"] = True
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        "4) 권장 후속 조치(격리/추가 확인)를 간결하고 객관적으로 정리하세요. "
+        "적용 불가(not_applicable) 또는 생략(skipped)된 도구는 실제 위험 탐지와 구분해 명확히 표기하고, "
+        "파일 경로·SHA-256·발견된 함수/심볼명은 정확히 인용하세요."
     )
     effective_timeout = None if timeout <= 0 else (max(timeout, 300) if unlimited else timeout)
-    try:
+
+    def _send_once(compact_mode: bool) -> str:
+        compact_report = build_llm_triage_payload(report, unlimited=not compact_mode)
+        user_payload = json.dumps(compact_report, ensure_ascii=False, indent=2)
+        if compact_mode and len(user_payload) > 24000:
+            user_payload = user_payload[:24000] + "\n... (truncated)"
+        body: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": _llm_messages(
+                system_prompt,
+                "다음 정적 분석 결과를 방어 관점에서 평가해 주세요:\n\n"
+                f"```json\n{user_payload}\n```",
+                lang,
+            ),
+        }
+        if on_chunk is not None:
+            body["stream"] = True
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             content_type = str(resp.headers.get("Content-Type") or "").lower()
             if on_chunk is not None and "text/event-stream" in content_type:
                 chunks: list[str] = []
+                emitted_len = 0
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
@@ -5502,17 +5917,28 @@ def query_local_llm(
                     piece = delta.get("content")
                     if piece:
                         chunks.append(piece)
-                        on_chunk(piece)
+                        visible = _extract_streaming_visible_text("".join(chunks))
+                        if len(visible) > emitted_len:
+                            on_chunk(visible[emitted_len:])
+                            emitted_len = len(visible)
                 if chunks:
-                    return "".join(chunks)
+                    return strip_llm_reasoning("".join(chunks))
                 return ""
             data = json.loads(resp.read().decode("utf-8"))
-        content = data["choices"][0]["message"]["content"]
+        content = strip_llm_reasoning(str(data["choices"][0]["message"]["content"]))
         if on_chunk is not None and content:
             on_chunk(content)
         return content
+
+    try:
+        try:
+            return _send_once(compact_mode=not unlimited)
+        except urllib.error.HTTPError as exc:
+            if unlimited and exc.code == 400:
+                return _send_once(compact_mode=True)
+            raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return f"[LLM 연결 실패: {endpoint} — {exc}]"
+        return f"[LLM 연결 실패: {endpoint} — {_format_llm_http_error(exc)}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         return f"[LLM 응답 파싱 실패: {exc}]"
 
@@ -5771,7 +6197,7 @@ def query_pc_audit_llm(
     try:
         with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        return strip_llm_reasoning(str(data["choices"][0]["message"]["content"]))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, json.JSONDecodeError) as exc:

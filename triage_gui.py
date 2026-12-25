@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 
 from i18n import (
     SUPPORTED_LANGUAGES,
@@ -417,59 +417,106 @@ class TriageApp:
 
     def _build_ui(self) -> None:
         t = self.colors
-        # 1) 상단 통합 네비게이션 바 (타이틀 · 기능별 탭 · 언어 · 테마 · 전체화면 · LLM 상태)
-        header = tk.Frame(self.root, bg=t["panel"], padx=10, pady=6)
+        # 1) 상단 1단 연결형 탭 바 (타이틀 · 업무 탭 | 테마 · Language · Help · 우측 [F11] 단독)
+        header = tk.Frame(self.root, bg=t["panel"], padx=10, pady=0)
         header.pack(fill="x", side="top")
         self._panel_widgets.append((header, "panel"))
 
         self.lbl_header = tk.Label(header, text="", bg=t["panel"], fg=t["fg"], font=FONT_TITLE)
-        self.lbl_header.pack(side="left", padx=(2, 10))
+        self.lbl_header.pack(side="left", padx=(2, 10), pady=6)
         self._labels_fg.append((self.lbl_header, "panel", "fg"))
 
-        for key, width in (("tools", 74), ("file", 78), ("folder", 78), ("pc", 78), ("ai", 78)):
+        for key, width in (
+            ("tools", 64),
+            ("file", 70),
+            ("folder", 70),
+            ("pc", 70),
+            ("locked", 74),
+            ("vault", 74),
+            ("ai", 70),
+        ):
             nb = RoundedButton(
-                header, "", lambda k=key: self._select_nav_tab(k), width=width, parent_bg=t["panel"]
+                header,
+                "",
+                lambda k=key: self._select_nav_tab(k),
+                tab_mode=True,
+                width=width,
+                height=30,
+                parent_bg=t["panel"],
             )
-            nb.pack(side="left", padx=2)
+            nb.pack(side="left", anchor="s", padx=1, pady=(5, 0))
             self._buttons_by_parent.append((nb, "panel"))
             self._nav_buttons[key] = nb
 
-        self.llm_badge = tk.Label(
-            header, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=9, pady=4, cursor="hand2"
-        )
-        self.llm_badge.pack(side="right", padx=(4, 0))
-        self.llm_badge.bind("<Button-1>", lambda _e: self._on_llm_badge_click())
+        sep_nav = tk.Frame(header, bg=t["border"], width=1, height=18)
+        sep_nav.pack(side="left", padx=(8, 8), pady=6)
+        self._panel_widgets.append((sep_nav, "border"))
 
-        self.btn_fs = RoundedButton(header, "", self._toggle_fullscreen, width=44, parent_bg=t["panel"])
-        self.btn_fs.pack(side="right", padx=2)
+        for key, fixed_label, width in (
+            ("theme", "", 66),
+            ("lang", "Language", 82),
+            ("help", "Help", 58),
+        ):
+            nb = RoundedButton(
+                header,
+                fixed_label,
+                lambda k=key: self._select_nav_tab(k),
+                tab_mode=True,
+                width=width,
+                height=30,
+                parent_bg=t["panel"],
+            )
+            nb.pack(side="left", anchor="s", padx=1, pady=(5, 0))
+            self._buttons_by_parent.append((nb, "panel"))
+            self._nav_buttons[key] = nb
+
+        self.btn_theme = self._nav_buttons["theme"]
+        self.btn_lang = self._nav_buttons["lang"]
+
+        self.btn_fs = RoundedButton(header, "", self._toggle_fullscreen, width=48, height=26, parent_bg=t["panel"])
+        self.btn_fs.pack(side="right", padx=(2, 0), pady=5)
         self._buttons_by_parent.append((self.btn_fs, "panel"))
 
-        self.btn_theme = RoundedButton(header, "", self._show_theme_menu, width=68, parent_bg=t["panel"])
-        self.btn_theme.pack(side="right", padx=2)
-        self._buttons_by_parent.append((self.btn_theme, "panel"))
-
-        self.btn_lang = RoundedButton(header, "", self._show_lang_menu, width=94, parent_bg=t["panel"])
-        self.btn_lang.pack(side="right", padx=(12, 2))
-        self._buttons_by_parent.append((self.btn_lang, "panel"))
-
-        # 2) 기능별 1단 리본 패널 (선택된 탭의 컨트롤만 1줄로 표시 + 우측 공통 저장/초기화)
+        # 2) 기능별 2단 연결형 리본 패널 (4면 1px Accent 테두리 + 활성 탭 하단 선 제거 브릿지)
         cfg = tk.Frame(
-            self.root, bg=t["card"], padx=10, pady=7, highlightbackground=t["border"], highlightthickness=1
+            self.root, bg=t["card"], padx=10, pady=6, highlightbackground=t["accent"], highlightthickness=1
         )
-        cfg.pack(fill="x", padx=10, pady=(6, 6))
+        cfg.pack(fill="x", padx=0, pady=(0, 6))
+        self._ribbon_frame = cfg
         self._panel_widgets.append((cfg, "card"))
 
+        self._tab_connector = tk.Frame(self.root, bg=t["card"], height=3, bd=0, highlightthickness=0)
+        header.bind("<Map>", lambda _e: self.root.after_idle(self._update_tab_connector))
+        header.bind("<Configure>", lambda _e: self.root.after_idle(self._update_tab_connector))
+        cfg.bind("<Map>", lambda _e: self.root.after_idle(self._update_tab_connector))
+        cfg.bind("<Configure>", lambda _e: self.root.after_idle(self._update_tab_connector))
+        self.root.after(50, self._update_tab_connector)
+
         common_right = tk.Frame(cfg, bg=t["card"])
-        common_right.pack(side="right", padx=(8, 0))
+        common_right.pack(side="right", padx=(6, 0))
         self._panel_widgets.append((common_right, "card"))
 
-        self.btn_clear = RoundedButton(common_right, "", self.clear_results, width=68, height=28, parent_bg=t["card"])
+        self.btn_clear = RoundedButton(
+            common_right, "", self.clear_results, ribbon_action=True, icon="⌫", width=62, height=48, parent_bg=t["card"]
+        )
         self.btn_clear.pack(side="right", padx=(4, 0))
         self._buttons_by_parent.append((self.btn_clear, "card"))
 
-        self.btn_save = RoundedButton(common_right, "", self.save_report, width=64, height=28, parent_bg=t["card"])
+        self.btn_save = RoundedButton(
+            common_right, "", self.save_report, ribbon_action=True, icon="💾", width=60, height=48, parent_bg=t["card"]
+        )
         self.btn_save.pack(side="right")
         self._buttons_by_parent.append((self.btn_save, "card"))
+
+        self.llm_badge = tk.Label(
+            common_right, text="", bg=t["btn"], fg=t["fg"], font=FONT_BOLD, padx=8, pady=4, cursor="hand2"
+        )
+        self.llm_badge.pack(side="right", padx=(4, 8))
+        self.llm_badge.bind("<Button-1>", lambda _e: self._on_llm_badge_click())
+
+        sep_common = tk.Frame(common_right, bg=t["border"], width=1, height=34)
+        sep_common.pack(side="right", padx=(6, 6))
+        self._panel_widgets.append((sep_common, "border"))
 
         # 2-1) 파일 분석 탭
         p_file = tk.Frame(cfg, bg=t["card"])
@@ -480,38 +527,95 @@ class TriageApp:
         self.lbl_target.pack(side="left", padx=(0, 6))
         self._labels_fg.append((self.lbl_target, "card", "muted"))
 
-        ent_file = tk.Entry(
-            p_file, textvariable=self.file_var, bg=t["input"], fg=t["fg"],
-            insertbackground=t["fg"], relief="flat", font=FONT_MONO,
+        ent_file = tk.Text(
+            p_file,
+            height=2,
+            width=24,
+            wrap="char",
+            bg=t["input"],
+            fg=t["fg"],
+            insertbackground=t["fg"],
+            relief="flat",
+            font=FONT_MONO,
+            padx=6,
+            pady=4,
+            highlightbackground=t["border"],
+            highlightthickness=1,
         )
-        ent_file.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        ent_file.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=2)
+        self.ent_file = ent_file
         self._entries.append(ent_file)
 
-        self.btn_browse = RoundedButton(p_file, "", self.browse_file, width=78, height=28, parent_bg=t["card"])
+        self._syncing_file_var = False
+        if self.file_var.get():
+            ent_file.insert("1.0", self.file_var.get())
+
+        def _sync_text_to_var(_event: tk.Event | None = None) -> None:
+            if self._syncing_file_var:
+                return
+            raw = ent_file.get("1.0", "end-1c").replace("\r", "").replace("\n", "")
+            if raw != self.file_var.get():
+                self._syncing_file_var = True
+                try:
+                    self.file_var.set(raw)
+                finally:
+                    self._syncing_file_var = False
+
+        def _sync_var_to_text(*_args: object) -> None:
+            if self._syncing_file_var:
+                return
+            val = self.file_var.get()
+            if ent_file.get("1.0", "end-1c") != val:
+                self._syncing_file_var = True
+                try:
+                    ent_file.delete("1.0", "end")
+                    if val:
+                        ent_file.insert("1.0", val)
+                finally:
+                    self._syncing_file_var = False
+
+        def _on_file_return(_event: tk.Event) -> str:
+            _sync_text_to_var()
+            return "break"
+
+        def _on_file_tab(event: tk.Event) -> str:
+            event.widget.tk_focusNext().focus()
+            return "break"
+
+        self.file_var.trace_add("write", _sync_var_to_text)
+        ent_file.bind("<KeyRelease>", _sync_text_to_var)
+        ent_file.bind("<FocusOut>", _sync_text_to_var)
+        ent_file.bind("<<Paste>>", lambda _e: self.root.after(1, _sync_text_to_var))
+        ent_file.bind("<Return>", _on_file_return)
+        ent_file.bind("<Tab>", _on_file_tab)
+
+        self.btn_browse = RoundedButton(
+            p_file, "", self.browse_file, ribbon_action=True, icon="📂", width=72, height=48, parent_bg=t["card"]
+        )
         self.btn_browse.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_browse, "card"))
 
         self.btn_static = RoundedButton(
-            p_file, "", lambda: self.start_analysis(use_llm=False), width=102, height=28, parent_bg=t["card"]
+            p_file, "", lambda: self.start_analysis(use_llm=False), ribbon_action=True, icon="🔍", width=98, height=48, parent_bg=t["card"]
         )
         self.btn_static.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_static, "card"))
 
         self.btn_ai = RoundedButton(
-            p_file, "", lambda: self.start_analysis(use_llm=True), accent=True, width=102, height=28, parent_bg=t["card"]
+            p_file, "", lambda: self.start_analysis(use_llm=True), icon="⚡", accent=True, width=98, height=48, parent_bg=t["card"]
         )
         self.btn_ai.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_ai, "card"))
 
         self.btn_stop = RoundedButton(
-            p_file, "", self.cancel_current_analysis, width=56, height=28, parent_bg=t["card"]
+            p_file, "", self.cancel_current_analysis, ribbon_action=True, icon="■", width=56, height=48, parent_bg=t["card"]
         )
         self.btn_stop.pack(side="left", padx=2)
         self.btn_stop.set_enabled(False)
         self._buttons_by_parent.append((self.btn_stop, "card"))
 
         self.btn_ws_copy = RoundedButton(
-            p_file, "", self.copy_to_decepticon_workspace, width=104, height=28, parent_bg=t["card"]
+            p_file, "", self.copy_to_decepticon_workspace, ribbon_action=True, icon="📋", width=104, height=48, parent_bg=t["card"]
         )
         self.btn_ws_copy.pack(side="left", padx=2)
         self._buttons_by_parent.append((self.btn_ws_copy, "card"))
@@ -522,19 +626,19 @@ class TriageApp:
         self._sub_panels["folder"] = p_folder
 
         self.btn_folder = RoundedButton(
-            p_folder, "", self.start_folder_audit, accent=True, width=96, height=28, parent_bg=t["card"]
+            p_folder, "", self.start_folder_audit, icon="📁", accent=True, width=92, height=48, parent_bg=t["card"]
         )
-        self.btn_folder.pack(side="left", padx=(0, 6))
+        self.btn_folder.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_folder, "card"))
 
         self.btn_diff_json = RoundedButton(
-            p_folder, "", self.compare_folder_baseline, width=110, height=28, parent_bg=t["card"]
+            p_folder, "", self.compare_folder_baseline, ribbon_action=True, icon="⚖", width=106, height=48, parent_bg=t["card"]
         )
-        self.btn_diff_json.pack(side="left", padx=(0, 12))
+        self.btn_diff_json.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_diff_json, "card"))
 
         self.btn_hash = RoundedButton(
-            p_folder, "", self._show_hash_menu, width=100, height=28, parent_bg=t["card"]
+            p_folder, "", self._show_hash_menu, ribbon_action=True, icon="🔐", width=96, height=48, parent_bg=t["card"]
         )
         self.btn_hash.pack(side="left", padx=(0, 12))
         self._buttons_by_parent.append((self.btn_hash, "card"))
@@ -561,29 +665,31 @@ class TriageApp:
         self._sub_panels["pc"] = p_pc
 
         self.btn_pc = RoundedButton(
-            p_pc, "", self.start_pc_audit, accent=True, width=96, height=28, parent_bg=t["card"]
+            p_pc, "", self.start_pc_audit, icon="🛡", accent=True, width=92, height=48, parent_bg=t["card"]
         )
-        self.btn_pc.pack(side="left", padx=(0, 6))
+        self.btn_pc.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_pc, "card"))
 
         self.btn_pc_base = RoundedButton(
-            p_pc, "", self.save_current_pc_baseline, width=116, height=28, parent_bg=t["card"]
+            p_pc, "", self.save_current_pc_baseline, ribbon_action=True, icon="💾", width=110, height=48, parent_bg=t["card"]
         )
-        self.btn_pc_base.pack(side="left", padx=(0, 6))
+        self.btn_pc_base.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_pc_base, "card"))
 
         self.btn_watch = RoundedButton(
-            p_pc, "", self.toggle_folder_watch, width=96, height=28, parent_bg=t["card"]
+            p_pc, "", self.toggle_folder_watch, ribbon_action=True, icon="👁", width=92, height=48, parent_bg=t["card"]
         )
-        self.btn_watch.pack(side="left", padx=(0, 6))
+        self.btn_watch.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_watch, "card"))
 
         self.btn_locked_file = RoundedButton(
             p_pc,
             "",
             self.open_locked_file_manager,
-            width=126,
-            height=28,
+            ribbon_action=True,
+            icon="🔒",
+            width=116,
+            height=48,
             parent_bg=t["card"],
         )
         self.btn_locked_file.pack(side="left")
@@ -691,30 +797,6 @@ class TriageApp:
             self._checks.append(check)
             self._tool_checks[name] = check
 
-        self.btn_run_tools = RoundedButton(
-            tool_actions,
-            "",
-            self.run_selected_tools,
-            accent=True,
-            width=104,
-            height=28,
-            parent_bg=t["card"],
-        )
-        self.btn_run_tools.pack(side="left", padx=(6, 4))
-        self._buttons_by_parent.append((self.btn_run_tools, "card"))
-
-        self.btn_stop_tools = RoundedButton(
-            tool_actions,
-            "",
-            self.cancel_current_analysis,
-            width=56,
-            height=28,
-            parent_bg=t["card"],
-        )
-        self.btn_stop_tools.pack(side="left")
-        self.btn_stop_tools.set_enabled(False)
-        self._buttons_by_parent.append((self.btn_stop_tools, "card"))
-
         tool_settings_row = tk.Frame(p_tools, bg=t["card"])
         tool_settings_row.pack(fill="x", pady=(6, 0))
         self._panel_widgets.append((tool_settings_row, "card"))
@@ -735,7 +817,7 @@ class TriageApp:
             ent = tk.Entry(
                 tool_settings_row,
                 textvariable=var,
-                width=6,
+                width=5,
                 bg=t["input"],
                 fg=t["fg"],
                 insertbackground=t["fg"],
@@ -743,36 +825,37 @@ class TriageApp:
                 font=FONT_MONO,
                 justify="right",
             )
-            ent.pack(side="left", padx=(0, 10), ipady=3)
+            ent.pack(side="left", padx=(0, 6), ipady=3)
             self._entries.append(ent)
 
         self.btn_apply_settings = RoundedButton(
             tool_settings_row,
             "",
             self._apply_control_panel_settings,
-            width=82,
+            accent=True,
+            width=76,
             height=26,
             parent_bg=t["card"],
         )
-        self.btn_apply_settings.pack(side="left", padx=(0, 6))
+        self.btn_apply_settings.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_apply_settings, "card"))
 
         self.btn_reset_settings = RoundedButton(
             tool_settings_row,
             "",
             self._restore_low_spec_defaults,
-            width=116,
+            width=102,
             height=26,
             parent_bg=t["card"],
         )
-        self.btn_reset_settings.pack(side="left", padx=(0, 6))
+        self.btn_reset_settings.pack(side="left", padx=(0, 4))
         self._buttons_by_parent.append((self.btn_reset_settings, "card"))
 
         self.btn_no_limits = RoundedButton(
             tool_settings_row,
             "",
             self._enable_no_limits,
-            width=112,
+            width=102,
             height=26,
             parent_bg=t["card"],
         )
@@ -903,6 +986,7 @@ class TriageApp:
             self.root, bg=t["panel"], padx=12, pady=8, highlightbackground=t["border"], highlightthickness=1
         )
         summary.pack(fill="x", padx=10, pady=(0, 6))
+        self._summary_frame = summary
         self._panel_widgets.append((summary, "panel"))
 
         self.meta_labels: dict[str, tk.Label] = {}
@@ -952,6 +1036,7 @@ class TriageApp:
         # 5) 결과 검색 바 + 뷰 (기존 탭 + 확장 도구 결과)
         search_bar = tk.Frame(self.root, bg=t["panel"], padx=8, pady=4)
         search_bar.pack(fill="x", padx=10, pady=(0, 4))
+        self._search_bar_frame = search_bar
         self._panel_widgets.append((search_bar, "panel"))
         self.lbl_search = tk.Label(
             search_bar, text="", bg=t["panel"], fg=t["muted"], font=FONT_UI
@@ -1035,14 +1120,16 @@ class TriageApp:
         self.txt_pc = self._make_text_tab(self.notebook, "tab_pc", FONT_MONO)
         self.txt_json = self._make_text_tab(self.notebook, "tab_json", FONT_MONO)
 
-        # 6) 하단 상태바 (notebook보다 먼저 pack 우선순위를 배정해 초기 실행 시 가려지지 않도록 고정)
+        # 6) 하단 상태바 (좌측 70% 상태 / 우측 30% 호버 도움말, 1024px 잘림 방지)
         status_bar = tk.Frame(self.root, bg=t["panel"], padx=10, pady=5)
         status_bar.pack(fill="x", side="bottom", before=self.notebook)
+        status_bar.columnconfigure(0, weight=7, uniform="status")
+        status_bar.columnconfigure(1, weight=3, uniform="status")
         self._panel_widgets.append((status_bar, "panel"))
         lbl_status = tk.Label(
             status_bar, textvariable=self.status_var, bg=t["panel"], fg=t["muted"], font=FONT_UI, anchor="w"
         )
-        lbl_status.pack(side="left", fill="x", expand=True)
+        lbl_status.grid(row=0, column=0, sticky="ew")
         self._labels_fg.append((lbl_status, "panel", "muted"))
         self.lbl_help = tk.Label(
             status_bar,
@@ -1051,9 +1138,8 @@ class TriageApp:
             fg=t["fg"],
             font=FONT_UI,
             anchor="e",
-            width=96,
         )
-        self.lbl_help.pack(side="right", padx=(10, 0))
+        self.lbl_help.grid(row=0, column=1, sticky="ew", padx=(10, 0))
         self._labels_fg.append((self.lbl_help, "panel", "fg"))
         self._hover_help = TkHoverHelp(
             self.lbl_help,
@@ -1065,6 +1151,147 @@ class TriageApp:
             text_provider=self._hover_help_text,
         )
         self._bind_button_help()
+        self._build_global_tile_views()
+
+    def _build_global_tile_views(self) -> None:
+        t = self.colors
+        self._tile_views: dict[str, tk.Frame] = {}
+        self._theme_tiles: dict[str, RoundedButton] = {}
+        self._lang_tiles: dict[str, RoundedButton] = {}
+
+        # 2단 리본 서브 패널 (테마 / Language / Help 진입 안내 + 116px 통일 버튼)
+        cfg = self._sub_panels["file"].master
+        for key, icon, label, target_key in (
+            ("theme", "🎨", "테마 선택", "theme"),
+            ("lang", "🌐", "Language", "lang"),
+            ("help", "❓", "Help / Guide", "help"),
+        ):
+            panel = tk.Frame(cfg, bg=t["card"])
+            self._panel_widgets.append((panel, "card"))
+            self._sub_panels[key] = panel
+            btn = RoundedButton(
+                panel,
+                label,
+                lambda k=target_key: self._select_nav_tab(k),
+                icon=icon,
+                width=116,
+                height=48,
+                parent_bg=t["card"],
+            )
+            btn.set_selected(True)
+            btn.pack(side="left", padx=(0, 8))
+            self._buttons_by_parent.append((btn, "card"))
+            if key == "theme":
+                self._theme_ribbon_btn = btn
+
+        # 본문 타일 뷰 — 테마 5종 (166x58, 5열)
+        v_theme = tk.Frame(self.root, bg=t["bg"], padx=18, pady=18)
+        self._panel_widgets.append((v_theme, "bg"))
+        lbl_t = tk.Label(v_theme, text="테마 선택 (5종)", bg=t["bg"], fg=t["fg"], font=FONT_TITLE, anchor="w")
+        lbl_t.pack(fill="x", pady=(0, 12))
+        self._labels_fg.append((lbl_t, "bg", "fg"))
+        self._lbl_theme_view_title = lbl_t
+        grid_t = tk.Frame(v_theme, bg=t["bg"])
+        grid_t.pack(anchor="w")
+        self._panel_widgets.append((grid_t, "bg"))
+        for idx, name in enumerate(THEMES):
+            r, c = divmod(idx, 5)
+            tb = RoundedButton(
+                grid_t,
+                theme_label(self.lang, name),
+                lambda n=name: self._apply_theme(n),
+                accent=(name == self.theme_name),
+                width=166,
+                height=58,
+                radius=4,
+                parent_bg=t["bg"],
+            )
+            tb.grid(row=r, column=c, padx=8, pady=8)
+            self._buttons_by_parent.append((tb, "bg"))
+            self._theme_tiles[name] = tb
+        self._tile_views["theme"] = v_theme
+
+        # 본문 타일 뷰 — 표준 21개 언어 (166x58, 5열)
+        v_lang = tk.Frame(self.root, bg=t["bg"], padx=18, pady=18)
+        self._panel_widgets.append((v_lang, "bg"))
+        lbl_l = tk.Label(v_lang, text="Language (21)", bg=t["bg"], fg=t["fg"], font=FONT_TITLE, anchor="w")
+        lbl_l.pack(fill="x", pady=(0, 12))
+        self._labels_fg.append((lbl_l, "bg", "fg"))
+        grid_l = tk.Frame(v_lang, bg=t["bg"])
+        grid_l.pack(anchor="w")
+        self._panel_widgets.append((grid_l, "bg"))
+        for idx, (code, label) in enumerate(SUPPORTED_LANGUAGES):
+            r, c = divmod(idx, 5)
+            lb = RoundedButton(
+                grid_l,
+                label,
+                lambda c=code: self._apply_language(c),
+                accent=(code == self.lang),
+                width=166,
+                height=58,
+                radius=4,
+                parent_bg=t["bg"],
+            )
+            lb.grid(row=r, column=c, padx=8, pady=8)
+            self._buttons_by_parent.append((lb, "bg"))
+            self._lang_tiles[code] = lb
+        self._tile_views["lang"] = v_lang
+
+        # 본문 뷰 — 잠긴 파일 / 격리 금고 (2개 1단 탭이 동일 결과창 공유)
+        from locked_file_manager.dialog import build_locked_file_panel
+        from locked_file_manager.safety import get_app_root
+
+        p_locked = tk.Frame(cfg, bg=t["card"])
+        self._panel_widgets.append((p_locked, "card"))
+        self._sub_panels["locked"] = p_locked
+
+        p_vault = tk.Frame(cfg, bg=t["card"])
+        self._panel_widgets.append((p_vault, "card"))
+        self._sub_panels["vault"] = p_vault
+
+        v_locked = tk.Frame(self.root, bg=t["bg"])
+        self._locked_file_panel = build_locked_file_panel(
+            v_locked,
+            dialog_parent=self.root,
+            ribbon_parent=p_locked,
+            vault_ribbon_parent=p_vault,
+            colors=t,
+            app_dir=get_app_root(),
+            btn_cls=RoundedButton,
+            font_ui=FONT_UI,
+            font_mono=FONT_MONO,
+            llm_url=self.llm_url_var.get().strip(),
+            llm_model=self.model_var.get().strip(),
+            lang=self.lang,
+            triage_report=self._last_report,
+            on_open_pc_audit=lambda: self._select_nav_tab("pc"),
+            close_on_pc_audit=False,
+        )
+        self._tile_views["locked"] = v_locked
+        self._tile_views["vault"] = v_locked
+
+        # 본문 뷰 — Help / 안내
+        v_help = tk.Frame(self.root, bg=t["bg"], padx=18, pady=18)
+        self._panel_widgets.append((v_help, "bg"))
+        lbl_h = tk.Label(v_help, text=f"Static_Triage-GUI v{APP_VERSION}", bg=t["bg"], fg=t["fg"], font=FONT_TITLE, anchor="w")
+        lbl_h.pack(fill="x", pady=(0, 10))
+        self._labels_fg.append((lbl_h, "bg", "fg"))
+        help_body = (
+            "• F11 : 전체 화면 진입 / 해제 (Esc 보조 해제)\n"
+            "• 제어판 : 분석 도구(Decepticon · REA · CAPA · FLOSS · YARA) 경로 및 타임아웃 설정\n"
+            "• 파일 분석 : 실행하지 않고 안전한 임시 복사본으로 정적 분석 + 로컬 LLM 요약\n"
+            "• 폴더 점검 : 배포 전 보안 점검 및 해시 기준 비교\n"
+            "• PC · 감시 : 열린 포트 · 시작프로그램 · 폴더 감시 · 잠긴 파일 진단\n"
+            "• 설정 · AI : 로컬 OpenAI 호환 API URL · 모델 · 무제한/타임아웃 설정\n"
+            "• 테마 / Language : 5종 표준 테마 · 21개 UI 언어 즉시 전환 및 자동 저장\n"
+            "• 로그 : logs\\YYYY-MM-DD_*.log (민감정보 제외, ERROR 스택 기록)"
+        )
+        lbl_hb = tk.Label(
+            v_help, text=help_body, bg=t["bg"], fg=t["fg"], font=FONT_UI, justify="left", anchor="nw"
+        )
+        lbl_hb.pack(fill="both", expand=True)
+        self._labels_fg.append((lbl_hb, "bg", "fg"))
+        self._tile_views["help"] = v_help
 
     def _make_text_tab(self, notebook: ttk.Notebook, title_key: str, font: tuple) -> tk.Text:
         t = self.colors
@@ -1091,18 +1318,89 @@ class TriageApp:
         self._text_widgets.append(txt)
         return txt
 
-    def _show_theme_menu(self) -> None:
+    def _open_tile_picker(
+        self,
+        anchor: tk.Widget,
+        items: list[tuple[str, str]],
+        current_value: str,
+        on_select: Callable[[str], None],
+        *,
+        columns: int = 5,
+        tile_width: int = 138,
+        tile_height: int = 44,
+    ) -> None:
+        existing = getattr(self, "_tile_popup", None)
+        if existing is not None:
+            try:
+                existing.destroy()
+            except tk.TclError:
+                pass
+            self._tile_popup = None
+
         t = self.colors
-        menu = tk.Menu(
-            self.root, tearoff=0, bg=t["panel"], fg=t["fg"],
-            activebackground=t["accent"], activeforeground=t["accent_fg"], font=FONT_UI,
+        popup = tk.Toplevel(self.root)
+        popup.overrideredirect(True)
+        popup.configure(
+            bg=t["card"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=8,
+            pady=8,
         )
-        for name in THEMES:
-            menu.add_command(
-                label=theme_label(self.lang, name),
-                command=lambda n=name: self._apply_theme(n),
+        self._tile_popup = popup
+
+        grid = tk.Frame(popup, bg=t["card"])
+        grid.pack()
+
+        def _close(_event: tk.Event | None = None) -> None:
+            if getattr(self, "_tile_popup", None) is popup:
+                self._tile_popup = None
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
+        for idx, (value, label) in enumerate(items):
+            r, c = divmod(idx, columns)
+            is_active = value == current_value
+            btn = RoundedButton(
+                grid,
+                label,
+                lambda v=value: (_close(), on_select(v)),
+                accent=is_active,
+                width=tile_width,
+                height=tile_height,
+                radius=4,
+                parent_bg=t["card"],
             )
-        menu.tk_popup(self.btn_theme.winfo_rootx(), self.btn_theme.winfo_rooty() + self.btn_theme.winfo_height())
+            btn.apply_theme(t, t["card"])
+            btn.grid(row=r, column=c, padx=4, pady=4)
+
+        popup.update_idletasks()
+        pw = popup.winfo_reqwidth()
+        ph = popup.winfo_reqheight()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = min(max(anchor.winfo_rootx() + anchor.winfo_width() - pw, 4), max(sw - pw - 4, 4))
+        y = anchor.winfo_rooty() + anchor.winfo_height() + 2
+        if y + ph > sh - 8:
+            y = max(anchor.winfo_rooty() - ph - 2, 4)
+        popup.geometry(f"+{x}+{y}")
+        popup.bind("<Escape>", _close)
+        popup.bind("<FocusOut>", _close)
+        popup.focus_force()
+
+    def _show_theme_menu(self) -> None:
+        items = [(name, theme_label(self.lang, name)) for name in THEMES]
+        self._open_tile_picker(
+            self.btn_theme,
+            items,
+            self.theme_name,
+            self._apply_theme,
+            columns=5,
+            tile_width=126,
+            tile_height=44,
+        )
 
     def _button_help_kind(self, widget: tk.Widget) -> str:
         if widget in self._nav_buttons.values():
@@ -1280,14 +1578,15 @@ class TriageApp:
             self._restore_help()
 
     def _show_lang_menu(self) -> None:
-        t = self.colors
-        menu = tk.Menu(
-            self.root, tearoff=0, bg=t["panel"], fg=t["fg"],
-            activebackground=t["accent"], activeforeground=t["accent_fg"], font=FONT_UI,
+        self._open_tile_picker(
+            self.btn_lang,
+            list(SUPPORTED_LANGUAGES),
+            self.lang,
+            self._apply_language,
+            columns=5,
+            tile_width=142,
+            tile_height=44,
         )
-        for code, label in SUPPORTED_LANGUAGES:
-            menu.add_command(label=label, command=lambda c=code: self._apply_language(c))
-        menu.tk_popup(self.btn_lang.winfo_rootx(), self.btn_lang.winfo_rooty() + self.btn_lang.winfo_height())
 
     def _select_nav_tab(self, tab_key: str) -> None:
         self._active_nav = tab_key
@@ -1296,9 +1595,52 @@ class TriageApp:
                 panel.pack(side="left", fill="x", expand=True)
             else:
                 panel.pack_forget()
+        tile_views = getattr(self, "_tile_views", {})
+        if tile_views:
+            summary_frame = getattr(self, "_summary_frame", None)
+            search_frame = getattr(self, "_search_bar_frame", None)
+            if tab_key in tile_views:
+                if summary_frame is not None:
+                    summary_frame.pack_forget()
+                if search_frame is not None:
+                    search_frame.pack_forget()
+                self.notebook.pack_forget()
+                active_view = tile_views[tab_key]
+                for view in tile_views.values():
+                    if view is not active_view:
+                        view.pack_forget()
+                active_view.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+            else:
+                for view in tile_views.values():
+                    view.pack_forget()
+                if summary_frame is not None and not summary_frame.winfo_manager():
+                    summary_frame.pack(fill="x", padx=10, pady=(0, 6))
+                if search_frame is not None and not search_frame.winfo_manager():
+                    search_frame.pack(fill="x", padx=10, pady=(0, 4))
+                if not self.notebook.winfo_manager():
+                    self.notebook.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         t = self.colors
         for k, nb in self._nav_buttons.items():
             nb.set_override_fill(t["accent"] if k == tab_key else None)
+        if hasattr(self, "_tab_connector"):
+            self.root.after_idle(self._update_tab_connector)
+
+    def _update_tab_connector(self) -> None:
+        connector = getattr(self, "_tab_connector", None)
+        ribbon = getattr(self, "_ribbon_frame", None)
+        nb = self._nav_buttons.get(getattr(self, "_active_nav", ""))
+        if connector is None or ribbon is None or nb is None:
+            return
+        try:
+            if nb.winfo_width() <= 1 or ribbon.winfo_width() <= 1:
+                return
+            x = nb.winfo_rootx() - self.root.winfo_rootx() + 1
+            y = ribbon.winfo_y() - 1
+            w = max(nb.winfo_width() - 2, 1)
+            connector.place(x=x, y=y, width=w, height=3)
+            connector.lift()
+        except tk.TclError:
+            pass
 
     def _toggle_paths_panel(self) -> None:
         self._paths_visible = not self._paths_visible
@@ -1320,11 +1662,16 @@ class TriageApp:
         for w, role in self._panel_widgets:
             w.configure(bg=t[role])
             if role in ("card", "panel") and str(w.cget("highlightthickness")) != "0":
-                w.configure(highlightbackground=t["border"])
+                w.configure(highlightbackground=t["accent"] if w is getattr(self, "_ribbon_frame", None) else t["border"])
+        if hasattr(self, "_tab_connector"):
+            self._tab_connector.configure(bg=t["card"])
+            self.root.after_idle(self._update_tab_connector)
         for lbl, role, fg_key in self._labels_fg:
             lbl.configure(bg=t[role], fg=t[fg_key])
         for ent in self._entries:
             ent.configure(bg=t["input"], fg=t["fg"], insertbackground=t["fg"])
+            if str(ent.cget("highlightthickness")) != "0":
+                ent.configure(highlightbackground=t["border"])
         for chk in self._checks:
             chk.configure(
                 bg=t["card"], fg=t["fg"], selectcolor=t["input"],
@@ -1338,7 +1685,17 @@ class TriageApp:
             btn.apply_theme(t, t[role])
         for k, nb in self._nav_buttons.items():
             nb.set_override_fill(t["accent"] if k == self._active_nav else None)
-        self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
+        for name, tb in getattr(self, "_theme_tiles", {}).items():
+            tb._accent = name == theme_name
+            tb.apply_theme(t, t["bg"])
+        for code, lb in getattr(self, "_lang_tiles", {}).items():
+            lb._accent = code == self.lang
+            lb.apply_theme(t, t["bg"])
+        self._nav_buttons["theme"].set_text(self._t("theme_btn"))
+        self._nav_buttons["lang"].set_text("Language")
+        self._nav_buttons["help"].set_text("Help")
+        if hasattr(self, "_locked_file_panel"):
+            self._locked_file_panel.apply_theme(t)
         self._update_llm_badge(self._llm_ok, count=self._llm_count)
         if persist:
             self._persist_settings()
@@ -1366,7 +1723,6 @@ class TriageApp:
         )
         self._update_pipeline_action_labels()
         self.btn_stop.set_text(self._t("btn_stop"))
-        self.btn_stop_tools.set_text(self._t("btn_stop"))
         self.btn_save.set_text(self._t("btn_save"))
         self.btn_clear.set_text(self._t("btn_clear"))
         self.btn_actions.set_text(self._t("btn_actions"))
@@ -1378,8 +1734,22 @@ class TriageApp:
         self._hover_help.refresh_language()
         self.btn_static_limit.set_text(self._format_static_limit_label())
         self.btn_fs.set_text(self._t("btn_fs"))
-        self.btn_theme.set_text(f"{self._t('theme_btn')} ▾")
-        self.btn_lang.set_text("Language ▾")
+        self._nav_buttons["theme"].set_text(self._t("theme_btn"))
+        self._nav_buttons["lang"].set_text("Language")
+        self._nav_buttons["help"].set_text("Help")
+        if hasattr(self, "_theme_ribbon_btn"):
+            self._theme_ribbon_btn.set_text(self._t("theme_btn"))
+        if hasattr(self, "_locked_file_panel"):
+            from locked_file_manager.dialog_i18n import tr_lf
+
+            self._nav_buttons["locked"].set_text(tr_lf(lang_code, "tab_locked"))
+            self._nav_buttons["vault"].set_text(tr_lf(lang_code, "tab_vault"))
+            self._locked_file_panel.apply_language(lang_code)
+        for name, tb in getattr(self, "_theme_tiles", {}).items():
+            tb.set_text(theme_label(lang_code, name))
+        for code, lb in getattr(self, "_lang_tiles", {}).items():
+            lb._accent = code == lang_code
+            lb.apply_theme(self.colors, self.colors["bg"])
 
         self.lbl_target.configure(text=self._t("lbl_target"))
         self.btn_browse.set_text(self._t("btn_browse"))
@@ -1403,7 +1773,6 @@ class TriageApp:
         )
         for name, check in self._tool_checks.items():
             check.configure(text=self._t(f"tool_{name}"))
-        self.btn_run_tools.set_text(self._t("tool_run_selected"))
         self.btn_detect_tools.set_text(self._t("tool_detect"))
         for key, label in self.tool_setting_labels.items():
             label.configure(text=self._t(f"tool_{key}"))
@@ -1870,8 +2239,19 @@ class TriageApp:
 
         raw = str(
             (self._last_report or {}).get("file") or self.file_var.get() or ""
-        ).strip()
+        ).strip().strip('"')
         initial = Path(raw) if raw else None
+        panel = getattr(self, "_locked_file_panel", None)
+        if panel is not None:
+            panel.update_llm_context(
+                self.llm_url_var.get().strip(),
+                self.model_var.get().strip(),
+                self._last_report,
+            )
+            if initial is not None:
+                panel.set_target_file(initial, run_diagnose=True)
+            self._select_nav_tab("locked")
+            return
         self._locked_file_win = open_locked_file_dialog(
             self.root,
             initial_file=initial,
@@ -2303,10 +2683,7 @@ class TriageApp:
             self.btn_reanalyze_ai.set_enabled((not busy) and bool(self._last_report))
         if hasattr(self, "btn_stop"):
             self.btn_stop.set_enabled(busy and cancellable)
-        if hasattr(self, "btn_stop_tools"):
-            self.btn_stop_tools.set_enabled(busy and cancellable)
-        if hasattr(self, "btn_run_tools"):
-            self.btn_run_tools.set_enabled(not busy)
+        if hasattr(self, "btn_detect_tools"):
             self.btn_detect_tools.set_enabled(not busy)
             if hasattr(self, "btn_apply_settings"):
                 self.btn_apply_settings.set_enabled(not busy)
@@ -3917,7 +4294,9 @@ class TriageApp:
                 if source == "folder_watch":
                     self.root.after(0, lambda e=exc: self._watch_target_error(target, e))
                 else:
-                    self.root.after(0, lambda e=exc: self._on_error(str(e)))
+                    msg = str(exc) or type(exc).__name__
+                    _LOG.exception("Analysis worker failed on %s", target)
+                    self.root.after(0, lambda m=msg: self._on_error(m))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -4025,6 +4404,18 @@ class TriageApp:
         if ai_text and ai_text.startswith("[LLM "):
             _LOG.warning("LLM issue on %s: %s", report.get("file"), ai_text.splitlines()[0])
 
+        if record_history:
+            try:
+                from local_triage import compute_report_diff, find_previous_report_for_file
+
+                prev_report = find_previous_report_for_file(
+                    str(report.get("file") or ""),
+                    exclude_analyzed_at=str(report.get("analyzed_at") or ""),
+                )
+                if prev_report is not None:
+                    report["previous_diff"] = compute_report_diff(report, prev_report)
+            except Exception:
+                pass
         self._set_lazy_generated(
             self.txt_ai,
             lambda: self._compose_ai_tab_text(report, rea_data, ai_text),
@@ -4208,11 +4599,12 @@ class TriageApp:
         return "\n".join(lines)
 
     def _on_error(self, msg: str) -> None:
-        _LOG.error("GUI error: %s", msg)
+        display_msg = msg.strip() or "알 수 없는 오류가 발생했습니다."
+        _LOG.error("GUI error: %s", display_msg)
         self._cancel_event = None
         self._set_busy(False)
-        self.status_var.set(self._t("st_error").format(msg=msg))
-        messagebox.showerror("분석 오류", msg)
+        self.status_var.set(self._t("st_error").format(msg=display_msg))
+        messagebox.showerror("분석 오류", display_msg)
 
     def _default_report_filename(self) -> str:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -1,4 +1,4 @@
-"""5종 표준 테마, 8px 라운드 버튼 및 설정(settings.json) 저장 모듈."""
+"""5종 표준 테마, 4px 라운드 버튼 · 연결형 2단 리본 탭 및 설정(settings.json) 저장 모듈."""
 
 from __future__ import annotations
 
@@ -107,6 +107,7 @@ FONT_UI = ("맑은 고딕", 9)
 FONT_BOLD = ("맑은 고딕", 9, "bold")
 FONT_TITLE = ("맑은 고딕", 11, "bold")
 FONT_MONO = ("Consolas", 9)
+FONT_ICON = ("Segoe UI Symbol", 13)
 
 
 def load_settings() -> dict[str, Any]:
@@ -182,8 +183,43 @@ def _draw_rounded_rect(
     return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
 
 
+def _draw_top_rounded_tab(
+    canvas: tk.Canvas,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    radius: int,
+    fill: str,
+    border: str,
+) -> tuple[int, int]:
+    r = min(radius, (x2 - x1) // 2, (y2 - y1) // 2)
+    pts = [
+        x1, y2,
+        x1, y1 + r,
+        x1, y1,
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2,
+    ]
+    poly = canvas.create_polygon(pts, smooth=False, fill=fill, outline="")
+    line = canvas.create_line(
+        x1, y2,
+        x1, y1 + r,
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1 + r,
+        x2, y2,
+        fill=border,
+        width=1,
+    )
+    return poly, line
+
+
 class RoundedButton(tk.Canvas):
-    """반경 8px 라운드 모서리가 적용된 테마 대응 커스텀 버튼."""
+    """반경 4px 라운드 모서리 버튼 · 아이콘 상단/텍스트 하단 · 연결형 2단 리본 탭."""
 
     def __init__(
         self,
@@ -192,9 +228,12 @@ class RoundedButton(tk.Canvas):
         command: Callable[[], None] | None = None,
         *,
         accent: bool = False,
+        tab_mode: bool = False,
+        ribbon_action: bool = False,
+        icon: str = "",
         width: int = 100,
         height: int = 28,
-        radius: int = 8,
+        radius: int = 4,
         parent_bg: str = "#181A1F",
     ) -> None:
         super().__init__(
@@ -207,8 +246,16 @@ class RoundedButton(tk.Canvas):
             cursor="hand2",
         )
         self._text = text
+        self._icon = icon
         self._command = command
         self._accent = accent
+        self._tab_mode = tab_mode
+        self._ribbon_action = ribbon_action
+        self._tab_active = False
+        self._selected = False
+        self._width = width
+        self._height = height
+        self._radius = radius
         self._enabled = True
         self._bg_color = "#2B3038"
         self._hover_color = "#353B45"
@@ -216,60 +263,153 @@ class RoundedButton(tk.Canvas):
         self._disabled_bg = "#21252B"
         self._disabled_fg = "#8B949E"
         self._border_color = "#2D323B"
+        self._theme: dict[str, str] = THEMES["다크"]
         self._override_bg: str | None = None
 
-        self._rect = _draw_rounded_rect(
-            self,
-            1,
-            1,
-            width - 1,
-            height - 1,
-            radius,
-            fill=self._bg_color,
-            outline=self._border_color,
-            width=1,
-        )
-        self._label = self.create_text(
-            width // 2,
-            height // 2,
-            text=text,
-            fill=self._fg_color,
-            font=FONT_BOLD,
-        )
+        self._tab_border_item: int | None = None
+        if self._tab_mode:
+            self._rect, self._tab_border_item = _draw_top_rounded_tab(
+                self, 0, 1, width - 1, height, 3, fill=parent_bg, border=parent_bg
+            )
+        else:
+            self._rect = _draw_rounded_rect(
+                self,
+                1,
+                1,
+                width - 1,
+                height - 1,
+                radius,
+                fill=self._bg_color,
+                outline=self._border_color,
+                width=1,
+            )
+        self._icon_item: int | None = None
+        if self._icon and not self._tab_mode and height >= 42:
+            self._icon_item = self.create_text(
+                width // 2,
+                height // 2 - 9,
+                text=self._icon,
+                fill=self._fg_color,
+                font=FONT_ICON,
+            )
+            self._label = self.create_text(
+                width // 2,
+                height // 2 + 12,
+                text=text,
+                fill=self._fg_color,
+                font=FONT_BOLD,
+            )
+        else:
+            self._label = self.create_text(
+                width // 2,
+                height // 2 + (1 if self._tab_mode else 0),
+                text=text,
+                fill=self._fg_color,
+                font=FONT_BOLD,
+            )
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
 
+    def _refresh_tab(self, hover: bool = False) -> None:
+        t = self._theme
+        if self._tab_active:
+            fill = t["card"]
+            border = t["accent"]
+            fg = t["fg"]
+        else:
+            fill = t["hover"] if hover else t["panel"]
+            border = t["border"] if hover else t["panel"]
+            fg = t["fg"] if hover else t["muted"]
+        self.itemconfigure(self._rect, fill=fill)
+        if self._tab_border_item is not None:
+            self.itemconfigure(self._tab_border_item, fill=border)
+        self.itemconfigure(self._label, fill=fg)
+
+    def set_tab_active(self, active: bool) -> None:
+        self._tab_active = bool(active)
+        if self._tab_mode:
+            self._refresh_tab(hover=False)
+
     def apply_theme(self, t: dict[str, str], parent_bg: str) -> None:
+        self._theme = t
         self.configure(bg=parent_bg)
+        if self._tab_mode:
+            self._refresh_tab(hover=False)
+            return
         if self._accent:
             self._bg_color = t["accent"]
             self._hover_color = t["accent_hover"]
             self._fg_color = t["accent_fg"]
             self._border_color = t["accent"]
+            self._hover_border_color = t["accent_hover"]
         else:
             self._bg_color = t["btn"]
             self._hover_color = t["hover"]
             self._fg_color = t["fg"]
             self._border_color = t["border"]
+            self._hover_border_color = t["border"]
         self._disabled_bg = t["panel"]
         self._disabled_fg = t["muted"]
         fill = self._override_bg or (self._bg_color if self._enabled else self._disabled_bg)
+        outline = self._border_color
+        fg = self._fg_color if self._enabled else self._disabled_fg
+        self.itemconfigure(self._rect, fill=fill, outline=outline)
+        self.itemconfigure(self._label, fill=fg)
+        if self._icon_item is not None:
+            self.itemconfigure(self._icon_item, fill=fg)
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = bool(selected)
+        t = self._theme
+        if self._tab_mode:
+            self.set_tab_active(selected)
+            return
+        if self._selected:
+            self._bg_color = t["hover"]
+            self._border_color = t["accent"]
+            self._fg_color = t["fg"]
+        elif self._accent:
+            self._bg_color = t["accent"]
+            self._border_color = t["accent"]
+            self._fg_color = t["accent_fg"]
+        else:
+            self._bg_color = t["btn"]
+            self._border_color = t["border"]
+            self._fg_color = t["fg"]
+        fill = self._override_bg or (self._bg_color if self._enabled else self._disabled_bg)
         self.itemconfigure(self._rect, fill=fill, outline=self._border_color)
         self.itemconfigure(self._label, fill=self._fg_color if self._enabled else self._disabled_fg)
+        if self._icon_item is not None:
+            self.itemconfigure(self._icon_item, fill=self._fg_color if self._enabled else self._disabled_fg)
 
     def set_override_fill(self, color: str | None) -> None:
+        if self._tab_mode:
+            self.set_tab_active(color is not None)
+            return
         self._override_bg = color
         fill = color or (self._bg_color if self._enabled else self._disabled_bg)
         self.itemconfigure(self._rect, fill=fill)
 
     def _on_enter(self, _event: tk.Event) -> None:
+        if self._tab_mode:
+            if self._enabled and not self._tab_active:
+                self._refresh_tab(hover=True)
+            return
         if self._enabled and not self._override_bg:
-            self.itemconfigure(self._rect, fill=self._hover_color)
+            self.itemconfigure(
+                self._rect,
+                fill=self._hover_color,
+                outline=getattr(self, "_hover_border_color", self._border_color),
+            )
 
     def _on_leave(self, _event: tk.Event) -> None:
+        if self._tab_mode:
+            if self._enabled and not self._tab_active:
+                self._refresh_tab(hover=False)
+            return
         if self._enabled and not self._override_bg:
-            self.itemconfigure(self._rect, fill=self._bg_color)
+            self.itemconfigure(self._rect, fill=self._bg_color, outline=self._border_color)
 
     def _on_click(self, _event: tk.Event) -> None:
         if self._enabled and self._command:
@@ -284,4 +424,7 @@ class RoundedButton(tk.Canvas):
         self.configure(cursor="hand2" if enabled else "arrow")
         fill = self._override_bg or (self._bg_color if enabled else self._disabled_bg)
         self.itemconfigure(self._rect, fill=fill)
-        self.itemconfigure(self._label, fill=self._fg_color if enabled else self._disabled_fg)
+        fg = self._fg_color if enabled else self._disabled_fg
+        self.itemconfigure(self._label, fill=fg)
+        if self._icon_item is not None:
+            self.itemconfigure(self._icon_item, fill=fg)

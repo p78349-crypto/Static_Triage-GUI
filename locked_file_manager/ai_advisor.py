@@ -49,14 +49,14 @@ def build_locked_file_llm_payload(
 
 def _lang_instruction(lang: str) -> str:
     if lang == "en":
-        return "Respond ONLY in English."
+        return "Respond in English. Preserve file paths, hashes, commands, and tool names as-is. Do not output thinking blocks."
     if lang == "ja":
-        return "Respond ONLY in Japanese."
+        return "Respond in Japanese. Preserve file paths, hashes, commands, and tool names as-is."
     if lang == "zh-CN":
-        return "Respond ONLY in Simplified Chinese."
+        return "Respond in Simplified Chinese. Preserve file paths, hashes, commands, and tool names as-is."
     if lang == "zh-TW":
-        return "Respond ONLY in Traditional Chinese."
-    return "반드시 한국어로만 답변하세요."
+        return "Respond in Traditional Chinese. Preserve file paths, hashes, commands, and tool names as-is."
+    return "반드시 한국어로만 답변하세요. 단, 파일 경로·해시·명령어·도구명 등 고유 식별자는 원문을 유지하고 내부 추론 과정은 출력하지 마세요."
 
 
 def query_locked_file_ai_summary(
@@ -118,7 +118,9 @@ def query_locked_file_ai_summary(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"])
+        from local_triage import strip_llm_reasoning
+
+        return strip_llm_reasoning(str(data["choices"][0]["message"]["content"]))
     except urllib.error.URLError as exc:
         return f"[LLM 연결 실패: {endpoint} — {exc}]"
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:

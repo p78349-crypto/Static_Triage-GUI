@@ -237,10 +237,9 @@ class LazyResultTests(unittest.TestCase):
                 )
                 request = urlopen.call_args.args[0]
                 body = json.loads(request.data)
-                expected = (
-                    "CRITICAL: You MUST write the entire response strictly "
-                    "in English. Do not use Korean or any other language."
-                )
+                from local_triage import LLM_OUTPUT_LANGUAGE_INSTRUCTIONS
+
+                expected = LLM_OUTPUT_LANGUAGE_INSTRUCTIONS["en"]
                 for message in body["messages"]:
                     self.assertTrue(message["content"].endswith(expected))
 
@@ -477,9 +476,9 @@ class LazyResultTests(unittest.TestCase):
         root.update_idletasks()
         root.update()
         row = app.btn_no_limits.master
-        self.assertGreaterEqual(app.btn_apply_settings.winfo_width(), 80)
-        self.assertGreaterEqual(app.btn_reset_settings.winfo_width(), 110)
-        self.assertGreaterEqual(app.btn_no_limits.winfo_width(), 108)
+        self.assertGreaterEqual(app.btn_apply_settings.winfo_width(), 74)
+        self.assertGreaterEqual(app.btn_reset_settings.winfo_width(), 100)
+        self.assertGreaterEqual(app.btn_no_limits.winfo_width(), 100)
         self.assertLessEqual(
             app.btn_no_limits.winfo_x() + app.btn_no_limits.winfo_width(),
             row.winfo_width() + 2,
@@ -515,7 +514,7 @@ class LazyResultTests(unittest.TestCase):
         app = TriageApp(root)
         for lang_code in ("ko", "en", "ja", "ar"):
             app._apply_language(lang_code, persist=False)
-            self.assertEqual(app.btn_lang._text, "Language ▾")
+            self.assertEqual(app.btn_lang._text, "Language")
 
     def test_apply_ai_reanalysis_clears_static_notice_key(self):
         root = tk.Tk()

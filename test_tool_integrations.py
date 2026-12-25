@@ -946,7 +946,6 @@ class ReviewRegressionTests(unittest.TestCase):
         app = MagicMock()
         TriageApp._set_busy(app, True, cancellable=False)
         app.btn_stop.set_enabled.assert_called_with(False)
-        app.btn_stop_tools.set_enabled.assert_called_with(False)
 
     def test_hash_reports_restore_to_their_own_views(self) -> None:
         for report, renderer in (
